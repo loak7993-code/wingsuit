@@ -7,12 +7,16 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libwayland-dev wayland-protocols pkg-config libxkbcommon-dev
+      - name: Install PipeWire, Wayland and the libraries the chat window (Rune) needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libwayland-dev wayland-protocols pkg-config libxkbcommon-dev mesa-vulkan-drivers libvulkan1 mold
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --workspace

@@ -61,7 +61,7 @@ Build from source. On Arch Linux:
 
 ```
 sudo pacman -S --needed base-devel rust pkgconf wayland wayland-protocols pipewire
-git clone https://github.com/OWNER/wingsuit.git
+git clone https://github.com/loak7993-code/wingsuit.git
 cd wingsuit
 cargo build --release
 cargo install --path crates/wingsuit

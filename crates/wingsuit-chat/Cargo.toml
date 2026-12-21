@@ -1,0 +1,15 @@
+[package]
+name = "wingsuit-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The wingsuit chat window and quick bubble"
+
+[[bin]]
+name = "wingsuit-chat"
+path = "src/main.rs"
+
+[dependencies]
+wingsuit-core = { workspace = true }
+serde_json = { workspace = true }
+rune = { workspace = true }

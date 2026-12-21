@@ -63,7 +63,8 @@ pub struct ProviderConfig {
     /// Use the endpoint's JSON mode when it has one.
     pub json_mode: bool,
     /// Extra request fields for this endpoint, merged into every request.
-    /// For Z.ai and other GLM endpoints: [provider.extra_body.thinking] type = "enabled".
+    /// For Z.ai and other GLM endpoints: [provider.extra_body.thinking] type = "disabled"
+    /// keeps every step quick; "enabled" makes the model reason first.
     pub extra_body: Option<toml::Value>,
     pub timeout_seconds: u64,
     /// Optional, only for the cost display. USD per million tokens.
@@ -525,9 +526,10 @@ max_tokens_field = "max_tokens"
 # Cost display only, USD per million tokens. Leave out to show tokens alone.
 # price_per_mtok_in = 0.25
 # price_per_mtok_out = 2.0
-# Extra request fields for your endpoint. Example for Z.ai (GLM) models:
+# Extra request fields for your endpoint. Example for Z.ai (GLM) models, where
+# thinking slows every step down; most people want it off:
 # [provider.extra_body.thinking]
-# type = "enabled"
+# type = "disabled"
 
 [guard]
 # A smaller model reviews steps. Leave [guard] out to reuse the main provider.
@@ -598,7 +600,7 @@ theme = "auto"
 opacity = 0.92
 # Font family; empty picks a sensible installed one.
 font = ""
-font_size = 15
+font_size = 18
 
 [capture]
 # "monitor" or "window".

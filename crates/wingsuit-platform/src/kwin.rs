@@ -24,15 +24,25 @@ pub enum KwinError {
     Io(#[from] std::io::Error),
 }
 
+/// KWin reports half-pixel geometry for windows on scaled outputs; round it.
+fn pixels<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    let value = f64::deserialize(deserializer)?;
+    Ok(value.round() as i32)
+}
+
 /// A window as KWin sees it. Geometry is in logical screen pixels.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct KWinWindow {
     pub id: String,
     pub cls: String,
     pub title: String,
+    #[serde(deserialize_with = "pixels")]
     pub x: i32,
+    #[serde(deserialize_with = "pixels")]
     pub y: i32,
+    #[serde(deserialize_with = "pixels")]
     pub w: i32,
+    #[serde(deserialize_with = "pixels")]
     pub h: i32,
     #[serde(default)]
     pub active: bool,
@@ -79,14 +89,26 @@ trait Scripting {
 impl Bridge {
     #[zbus(name = "windows")]
     async fn windows(&mut self, json: String) {
-        match serde_json::from_str::<Vec<KWinWindow>>(&json) {
-            Ok(windows) => {
-                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                s.windows = windows;
-                s.updated = Some(Instant::now());
+        // One odd window must not cost us the whole list.
+        let windows: Vec<KWinWindow> = match serde_json::from_str::<Vec<serde_json::Value>>(&json) {
+            Ok(items) => items
+                .into_iter()
+                .filter_map(|item| match serde_json::from_value::<KWinWindow>(item) {
+                    Ok(window) => Some(window),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "kwin bridge skipped a window it could not read");
+                        None
+                    }
+                })
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "kwin bridge received unparsable window data");
+                return;
             }
-            Err(e) => tracing::warn!(error = %e, "kwin bridge received unparsable window data"),
-        }
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.windows = windows;
+        state.updated = Some(Instant::now());
     }
 
     /// Messages from the scripts, so failures inside the compositor are visible.
@@ -133,7 +155,7 @@ function wingsuitList() {
                 id: w.internalId.toString(),
                 cls: "" + w.resourceClass,
                 title: "" + w.caption,
-                x: g.x, y: g.y, w: g.width, h: g.height,
+                x: Math.round(g.x), y: Math.round(g.y), w: Math.round(g.width), h: Math.round(g.height),
                 active: w.active,
                 minimized: w.minimized,
                 normal: w.normalWindow,
@@ -341,6 +363,27 @@ impl Drop for KWinBridge {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn half_pixel_geometry_and_odd_entries_survive() {
+        let json = r#"[
+            {"id":"1","cls":"kate","title":"notes.txt","x":645.5,"y":120,"w":800.25,"h":599.5,"active":true},
+            {"id":"2","cls":"org.kde.konsole","title":"shell","x":0,"y":0,"w":640,"h":480},
+            {"id":"3","cls":"broken"}
+        ]"#;
+        let windows: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
+        let parsed: Vec<KWinWindow> = windows
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<KWinWindow>(item).ok())
+            .collect();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            (parsed[0].x, parsed[0].y, parsed[0].w, parsed[0].h),
+            (646, 120, 800, 600)
+        );
+        assert!(parsed[0].active);
+    }
+
     use super::*;
 
     #[test]

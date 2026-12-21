@@ -17,7 +17,7 @@ use crate::eis::EisInput;
 use crate::frame_slot::FrameSlot;
 use crate::keys;
 use crate::kwin::{self, KWinBridge, KWinState};
-use crate::overlay_wayland::{OverlayCmd, OverlayEvent, OverlayHandle, OverlayOptions};
+use crate::overlay_wayland::{self, OverlayCmd, OverlayEvent, OverlayHandle, OverlayOptions};
 use crate::pipewire;
 use crate::portal::{self, PortalSession, SessionOptions};
 
@@ -57,6 +57,8 @@ pub struct LinuxPlatform {
     caps: Caps,
     events: Mutex<mpsc::Receiver<OverlayEvent>>,
     last_view: Mutex<OverlayView>,
+    /// The decision being waited on, so a chat window can answer it too.
+    pending_confirm: Arc<Mutex<Option<overlay_wayland::ConfirmReply>>>,
     hover: Duration,
     session: PortalSession,
 }
@@ -204,6 +206,7 @@ pub async fn connect(opts: LinuxOptions) -> Result<Arc<LinuxPlatform>, SetupErro
         caps,
         events: Mutex::new(events),
         last_view: Mutex::new(OverlayView::idle()),
+        pending_confirm: Arc::new(Mutex::new(None)),
         hover: Duration::from_millis(60),
         session,
     }))
@@ -563,16 +566,30 @@ impl Platform for LinuxPlatform {
                 "no overlay to confirm on; start wingsuit with the overlay enabled",
             ));
         };
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (reply, rx) = overlay_wayland::confirm_slot();
+        *self
+            .pending_confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&reply));
         overlay
             .send(OverlayCmd::Confirm {
                 card: card.clone(),
-                reply: tx,
+                reply,
             })
             .map_err(PlatformError::Failed)?;
         rx.await.map_err(|_| {
             PlatformError::Failed("the overlay closed before the operator answered".into())
         })
+    }
+
+    fn answer(&self, choice: ConfirmOption) -> bool {
+        let slot = std::mem::take(
+            &mut *self
+                .pending_confirm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        slot.is_some_and(|reply| overlay_wayland::answer_slot(&reply, choice))
     }
 
     fn last_view(&self) -> OverlayView {

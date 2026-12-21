@@ -61,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         state: State::Acting,
         headline: "Nested probe: drawing the overlay".into(),
         detail: Some("move the pointer inside the test window".into()),
+        bubble: None,
         annotations: vec![Annotation {
             shape: Shape::Box,
             rect: wingsuit_core::frame::Rect::new(40, 40, 500, 300),
@@ -231,6 +232,7 @@ async fn kwin_and_overlay_only(out: PathBuf) -> anyhow::Result<()> {
         state: State::Acting,
         headline: "Nested probe: overlay on a real KWin".into(),
         detail: Some("drawn through zwlr_layer_shell".into()),
+        bubble: None,
         annotations: vec![Annotation {
             shape: Shape::Box,
             rect: wingsuit_core::frame::Rect::new(50, 50, 480, 280),

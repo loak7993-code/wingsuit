@@ -5,6 +5,7 @@
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::io::FromRawFd;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -57,8 +58,24 @@ pub enum OverlayCmd {
     Clear,
     Confirm {
         card: ConfirmCard,
-        reply: oneshot::Sender<ConfirmOption>,
+        reply: ConfirmReply,
     },
+}
+
+/// Where the answer to a pending decision goes. The overlay's buttons and the
+/// chat window share it; whoever answers first wins.
+pub type ConfirmReply = Arc<Mutex<Option<oneshot::Sender<ConfirmOption>>>>;
+
+/// A fresh reply slot with its receiving end.
+pub fn confirm_slot() -> (ConfirmReply, oneshot::Receiver<ConfirmOption>) {
+    let (tx, rx) = oneshot::channel();
+    (Arc::new(Mutex::new(Some(tx))), rx)
+}
+
+/// Hands a decision to whoever is waiting. False when it was already answered.
+pub fn answer_slot(slot: &ConfirmReply, choice: ConfirmOption) -> bool {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    guard.take().is_some_and(|tx| tx.send(choice).is_ok())
 }
 
 /// What the operator did on the overlay.
@@ -239,7 +256,7 @@ struct OverlayState {
     pixel_size: (u32, u32),
     renderer: Option<Renderer>,
     view: OverlayView,
-    pending: Option<(ConfirmCard, oneshot::Sender<ConfirmOption>)>,
+    pending: Option<(ConfirmCard, ConfirmReply)>,
     image: Option<ShmImage>,
     pointer: Option<WlPointer>,
     keyboard: Option<WlKeyboard>,
@@ -300,7 +317,7 @@ impl OverlayState {
         qh: &QueueHandle<Self>,
     ) -> Result<(), OverlayError> {
         if let Some((_, reply)) = self.pending.take() {
-            let _ = reply.send(choice);
+            answer_slot(&reply, choice);
             self.emit(OverlayEvent::Choice(choice));
         }
         self.focus = None;

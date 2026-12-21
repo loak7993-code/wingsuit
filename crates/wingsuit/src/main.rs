@@ -6,7 +6,7 @@ mod session;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -90,6 +90,12 @@ enum Cmd {
     Resume,
     /// Show what the session is doing.
     Status,
+    /// A console for the running session: type tasks, watch status.
+    Console,
+    /// Open the chat window for the session (starts the session when none runs).
+    Chat,
+    /// Open the quick bubble: type a task, press Enter. Bind it to a keyboard shortcut.
+    Bubble,
     /// Demo: the real loop against a fake mail app. Scripted model by default; --live uses the configured model.
     Demo {
         #[arg(long, default_value = "1.0")]
@@ -469,6 +475,9 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Stop => simple(&paths, ipc::Command::Stop).await,
         Cmd::Pause => simple(&paths, ipc::Command::Pause).await,
         Cmd::Resume => simple(&paths, ipc::Command::Resume).await,
+        Cmd::Console => ipc::console(&paths.socket_path()).await,
+        Cmd::Chat => gui(&paths, GuiMode::Chat).await,
+        Cmd::Bubble => gui(&paths, GuiMode::Bubble).await,
         Cmd::Status => {
             match ipc::send(&paths.socket_path(), &ipc::Command::Status).await {
                 Err(e) => {
@@ -476,19 +485,7 @@ async fn run(cli: Cli) -> Result<()> {
                     return Ok(());
                 }
                 Ok(update) => match update {
-                    Some(ipc::Update::Status {
-                        state,
-                        headline,
-                        step,
-                        max_steps,
-                        elapsed_seconds,
-                        paused,
-                    }) => {
-                        println!(
-                            "{state}{}: {headline}  step {step}/{max_steps}, {elapsed_seconds}s",
-                            if paused { " (paused)" } else { "" }
-                        );
-                    }
+                    Some(status @ ipc::Update::Status { .. }) => println!("{}", status.describe()),
                     _ => println!("session is idle"),
                 },
             }
@@ -787,7 +784,28 @@ async fn finish(platform: Arc<LinuxPlatform>, report: TaskReport) -> Result<()> 
     Ok(())
 }
 
+/// Holds the session lock for as long as this process lives, so two sessions
+/// never fight over the desktop, the overlay or the control socket.
+fn hold_session_lock(paths: &Paths) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(&paths.state_dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(paths.state_dir.join("listen.lock"))
+        .context("opening the session lock")?;
+    // SAFETY: flock only touches this open file descriptor.
+    let taken = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
+    if !taken {
+        anyhow::bail!("another wingsuit session is running or starting");
+    }
+    Ok(lock)
+}
+
 async fn listen(paths: &Paths, desktop: &Desktop, stdin: bool) -> Result<()> {
+    let _lock = hold_session_lock(paths)?;
     let (cfg, _) = load_config(paths)?;
     let rt = runtime(&cfg, desktop)?;
     let platform = connect(&rt.config, paths, desktop).await?;
@@ -1064,7 +1082,10 @@ async fn overlay_check(
     let view = OverlayView {
         state: State::Acting,
         headline: "wingsuit selftest: overlay on your desktop".into(),
-        detail: Some("this bar and the card below are drawn by wingsuit".into()),
+        detail: Some("this bar and the bubble below are drawn by wingsuit".into()),
+        bubble: Some(
+            "This is the agent's reply bubble: what it is doing and why, in plain words.".into(),
+        ),
         annotations: vec![Annotation {
             shape: wingsuit_core::action::Shape::Box,
             rect: wingsuit_core::frame::Rect::new(560, 440, 800, 200),
@@ -1140,4 +1161,89 @@ async fn overlay_check(
 fn _unused(q: Query<'_>, g: Gate, c: ConfirmOption, p: PlatformEvent) -> Verdict {
     let _ = (q, g, c, p);
     Verdict::Allow
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuiMode {
+    Chat,
+    Bubble,
+}
+
+/// Opens the chat window (or just the bubble) next to this binary. The session
+/// is started first when none is running.
+async fn gui(paths: &Paths, mode: GuiMode) -> Result<()> {
+    let exe = std::env::current_exe().context("finding the wingsuit binary")?;
+    let dir = exe
+        .parent()
+        .context("the wingsuit binary has no parent directory")?
+        .to_path_buf();
+    let bin = dir.join("wingsuit-chat");
+    if !bin.exists() {
+        anyhow::bail!(
+            "{} not found. Build it with: cargo build --release -p wingsuit-chat",
+            bin.display()
+        );
+    }
+    if ipc::send(&paths.socket_path(), &ipc::Command::Status)
+        .await
+        .is_err()
+    {
+        start_session(&dir, paths)?;
+        println!("starting the wingsuit session (KDE may ask for permission once)...");
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut up = false;
+        while Instant::now() < deadline {
+            if ipc::send(&paths.socket_path(), &ipc::Command::Status)
+                .await
+                .is_ok()
+            {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !up {
+            anyhow::bail!(
+                "the session did not start. See the log at {}",
+                paths.cache_dir.join("listen.log").display()
+            );
+        }
+    }
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.env("WINGSUIT_SOCKET", paths.socket_path())
+        .env("WINGSUIT_LAUNCHER", &exe)
+        .env(
+            "WINGSUIT_CHAT_ZOOM",
+            std::env::var("WINGSUIT_CHAT_ZOOM").unwrap_or_default(),
+        );
+    if mode == GuiMode::Bubble {
+        cmd.env("WINGSUIT_MODE", "bubble");
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("starting {}", bin.display()))?;
+    if !status.success() {
+        anyhow::bail!("the chat window exited with {status}");
+    }
+    Ok(())
+}
+
+/// Starts 'wingsuit listen' in the background, logging to the cache directory.
+fn start_session(dir: &std::path::Path, paths: &Paths) -> Result<()> {
+    std::fs::create_dir_all(&paths.cache_dir)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.cache_dir.join("listen.log"))
+        .context("opening listen.log")?;
+    let mut cmd = std::process::Command::new(dir.join("wingsuit"));
+    cmd.arg("listen")
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    // Its own process group, so closing the terminal leaves the session alone.
+    cmd.process_group(0);
+    use std::os::unix::process::CommandExt;
+    cmd.spawn().context("starting wingsuit listen")?;
+    Ok(())
 }

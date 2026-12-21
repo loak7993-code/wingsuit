@@ -1,82 +1,16 @@
-//! Control socket: newline-delimited JSON between 'wingsuit listen' and the
-//! one-shot commands (say, stop, pause, resume, status). Bind it to a shortcut
-//! such as Meta+Space running 'wingsuit say' to get a system-wide hotkey.
+//! Control socket: newline-delimited JSON between 'wingsuit listen' and its
+//! clients (say, stop, pause, resume, status, the console, the chat window).
+//! Bind 'wingsuit bubble' to a shortcut such as Meta+Space to get a system-wide
+//! hotkey for the quick bubble.
 
 use std::path::Path;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
-use wingsuit_core::provenance::Source;
 
-/// A command for the running session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub enum Command {
-    /// Start a task, or steer the running one.
-    Run {
-        text: String,
-        #[serde(default)]
-        source: Voice,
-    },
-    /// Add an instruction to the running task.
-    Steer {
-        text: String,
-        #[serde(default)]
-        source: Voice,
-    },
-    Stop,
-    Pause,
-    Resume,
-    Status,
-    Quit,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Voice {
-    #[default]
-    Operator,
-    Unverified,
-    Verified,
-}
-
-impl From<Voice> for Source {
-    fn from(v: Voice) -> Source {
-        match v {
-            Voice::Operator => Source::Operator,
-            Voice::Unverified => Source::Voice { verified: false },
-            Voice::Verified => Source::Voice { verified: true },
-        }
-    }
-}
-
-/// What the session tells its clients.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum Update {
-    Status {
-        state: String,
-        headline: String,
-        step: u32,
-        max_steps: u32,
-        elapsed_seconds: u64,
-        paused: bool,
-    },
-    Done {
-        outcome: String,
-        steps: u32,
-        actions_executed: u32,
-        actions_skipped: u32,
-        confirmations_asked: u32,
-        duration_seconds: f64,
-    },
-    Log {
-        message: String,
-    },
-}
+pub use wingsuit_core::ipc::{Command, Update, Voice};
 
 /// Serves the control socket until the command channel closes.
 pub async fn serve(
@@ -165,6 +99,64 @@ pub async fn send(path: &Path, command: &Command) -> anyhow::Result<Option<Updat
         write.shutdown().await?;
         Ok(None)
     }
+}
+
+/// The console: a window where you type tasks and read what the session does.
+pub async fn console(path: &Path) -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let stream = UnixStream::connect(path).await.map_err(|e| {
+        anyhow::anyhow!(
+            "no wingsuit session is listening at {} ({e}). Start one with: wingsuit listen",
+            path.display()
+        )
+    })?;
+    println!("wingsuit console. Type a task and press Enter. Also: :pause  :resume  :stop  :quit");
+    let (read, mut write) = stream.into_split();
+    let mut printer = tokio::spawn(async move {
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<Update>(&line) {
+                Ok(update) => println!("{}", update.describe()),
+                Err(_) => println!("{line}"),
+            }
+        }
+    });
+    let mut input = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        let line = tokio::select! {
+            _ = &mut printer => { println!("the session closed."); break; }
+            line = input.next_line() => match line { Ok(Some(line)) => line, _ => break },
+        };
+        let line = line.trim().to_string();
+        let command = match line.as_str() {
+            "" => continue,
+            ":quit" | ":q" | "/quit" => break,
+            ":pause" | "/pause" => Command::Pause,
+            ":resume" | "/resume" => Command::Resume,
+            ":stop" | "/stop" => Command::Stop,
+            ":approve" | "/approve" | ":yes" | "/yes" | ":y" => Command::Confirm {
+                choice: wingsuit_core::ui::ConfirmOption::Approve,
+            },
+            ":deny" | "/deny" | ":no" | "/no" | ":n" => Command::Confirm {
+                choice: wingsuit_core::ui::ConfirmOption::Deny,
+            },
+            other => Command::Run {
+                text: other.to_string(),
+                source: Voice::Operator,
+            },
+        };
+        let json = serde_json::to_string(&command)?;
+        if write
+            .write_all(format!("{json}\n").as_bytes())
+            .await
+            .is_err()
+        {
+            break;
+        }
+        write.flush().await?;
+    }
+    printer.abort();
+    Ok(())
 }
 
 /// Reads newline-delimited commands from stdin, for 'wingsuit listen --stdin'.

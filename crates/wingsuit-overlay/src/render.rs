@@ -249,16 +249,22 @@ impl Renderer {
             return layout;
         }
         let pad = (10.0 * s).max(6.0);
-        let bar_w = (width as f32 - 16.0 * s).min(880.0 * s);
+        // With a chat bubble the bar is wider so the reply has room.
+        let bar_w = (width as f32 - 16.0 * s).min(if view.bubble.is_some() {
+            960.0 * s
+        } else {
+            880.0 * s
+        });
         let bar_x = (width as f32 - bar_w) / 2.0;
         let bar_y = 8.0 * s;
         let row = 44.0 * s;
         let detail_row = if view.detail.is_some() { 22.0 * s } else { 0.0 };
+        let bubble = self.bubble_height(view, bar_w - 48.0 * s, s);
         let bar = Rect::new(
             bar_x.round() as i32,
             bar_y.round() as i32,
             bar_w.round() as i32,
-            (row + detail_row).round() as i32,
+            (row + detail_row + bubble).round() as i32,
         );
         let btn_h = (30.0 * s).round() as i32;
         let btn_w = (64.0 * s).round() as i32;
@@ -338,6 +344,16 @@ impl Renderer {
             });
         }
         layout
+    }
+
+    /// Height of the chat bubble under the status row, including its padding.
+    fn bubble_height(&mut self, view: &OverlayView, max_width: f32, s: f32) -> f32 {
+        let Some(bubble) = view.bubble.as_deref().filter(|b| !b.trim().is_empty()) else {
+            return 0.0;
+        };
+        let text_size = (self.base_size * s * 1.25).max(16.0);
+        let lines = self.wrap(bubble, max_width, text_size, Weight::NORMAL, 8);
+        lines.len() as f32 * line_h(text_size) + 16.0 * s
     }
 
     fn button_label(option: ConfirmOption) -> &'static str {
@@ -456,6 +472,30 @@ impl Renderer {
                         false,
                         focus == Some(usize::MAX),
                     );
+                }
+                let mut after_detail =
+                    bar.y as f32 + 44.0 * s + if view.detail.is_some() { 22.0 * s } else { 0.0 };
+                if let Some(bubble) = view.bubble.as_deref().filter(|b| !b.trim().is_empty()) {
+                    let text_size = (self.base_size * s * 1.25).max(16.0);
+                    let lines = self.wrap(
+                        bubble,
+                        bar.w as f32 - 48.0 * s,
+                        text_size,
+                        Weight::NORMAL,
+                        8,
+                    );
+                    for line in &lines {
+                        self.text(
+                            &mut pixmap,
+                            line,
+                            bar.x as f32 + 24.0 * s,
+                            after_detail + 8.0 * s,
+                            text_size,
+                            Weight::NORMAL,
+                            t.text,
+                        );
+                        after_detail += line_h(text_size);
+                    }
                 }
                 if let Some(detail) = &view.detail {
                     let mut detail = detail.clone();
@@ -976,6 +1016,7 @@ mod tests {
             state,
             headline: "Step 3: opening the export dialog".into(),
             detail: Some("click at (120, 80)".into()),
+            bubble: Some("Opening the export dialog, then I will pick PDF.".into()),
             annotations: vec![],
             confirm: None,
             meter: Meter {

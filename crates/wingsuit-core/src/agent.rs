@@ -36,6 +36,19 @@ pub enum UserEvent {
     Steer { text: String, source: Source },
 }
 
+/// What the agent says out loud, for chat windows and transcripts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEvent {
+    /// A progress line from the agent.
+    Say(String),
+    /// The agent needs an answer.
+    Ask(String),
+    /// The task finished.
+    Done(String),
+    /// The task stopped without finishing.
+    Failed(String),
+}
+
 /// Why a task ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StopReason {
@@ -181,6 +194,8 @@ struct Run {
     last_pointer: Option<Point>,
     last_action_at: Option<Instant>,
     said: Option<String>,
+    /// The agent's latest spoken line, shown as a chat bubble on the overlay.
+    bubble: Option<String>,
     annotations: Vec<Annotation>,
     target: Option<String>,
     pending: VecDeque<UserEvent>,
@@ -210,6 +225,7 @@ impl Run {
             last_pointer: None,
             last_action_at: None,
             said: None,
+            bubble: None,
             annotations: Vec::new(),
             target: None,
             pending: VecDeque::new(),
@@ -234,6 +250,7 @@ impl Run {
             state,
             headline: headline.into(),
             detail,
+            bubble: self.bubble.clone(),
             annotations: self.annotations.clone(),
             confirm: None,
             meter: Meter {
@@ -302,6 +319,7 @@ pub struct Agent {
     policy: Policy,
     audit: Audit,
     events: mpsc::Receiver<UserEvent>,
+    say_tx: Option<mpsc::Sender<AgentEvent>>,
     settings: AgentSettings,
 }
 
@@ -321,7 +339,20 @@ impl Agent {
             policy,
             audit,
             events,
+            say_tx: None,
             settings: AgentSettings::default(),
+        }
+    }
+
+    /// Where the agent's spoken lines go, for chat windows.
+    pub fn with_events(mut self, events: mpsc::Sender<AgentEvent>) -> Self {
+        self.say_tx = Some(events);
+        self
+    }
+
+    fn say(&self, event: AgentEvent) {
+        if let Some(tx) = &self.say_tx {
+            let _ = tx.try_send(event);
         }
     }
 
@@ -812,6 +843,8 @@ impl Agent {
             match &action {
                 Action::Say { text } => {
                     run.said = Some(text.clone());
+                    run.bubble = Some(text.clone());
+                    self.say(AgentEvent::Say(text.clone()));
                     let view = run.view(State::Acting, text.clone(), None);
                     let _ = self.platform.show(&view).await;
                     continue;
@@ -855,10 +888,18 @@ impl Agent {
                     continue;
                 }
                 Action::Done { summary } => {
+                    run.bubble = Some(if summary.trim().is_empty() {
+                        "Done.".to_string()
+                    } else {
+                        summary.clone()
+                    });
+                    self.say(AgentEvent::Done(summary.clone()));
                     terminal = Some(StopReason::Done(summary.clone()));
                     break;
                 }
                 Action::Ask { text } => {
+                    run.bubble = Some(text.clone());
+                    self.say(AgentEvent::Ask(text.clone()));
                     terminal = Some(StopReason::Asked(text.clone()));
                     break;
                 }
@@ -1209,6 +1250,9 @@ impl Agent {
     }
 
     async fn finish(&mut self, run: &mut Run, stop: StopReason) -> TaskReport {
+        if !stop.is_success() {
+            self.say(AgentEvent::Failed(stop.describe()));
+        }
         run.report.duration = run.started.elapsed();
         run.report.cost = run.has_pricing.then(|| run.budget.cost());
         run.report.history = run.conversation.clone();
@@ -1229,14 +1273,30 @@ impl Agent {
             }),
         );
         let (state, headline, detail) = match &stop {
-            StopReason::Done(s) => (State::Done, s.clone(), None),
-            StopReason::Asked(q) => (
-                State::Done,
-                "The agent has a question".to_string(),
-                Some(q.clone()),
-            ),
-            StopReason::Stopped => (State::Done, "Stopped at your request".to_string(), None),
-            other => (State::Error, "Stopped".to_string(), Some(other.describe())),
+            StopReason::Done(s) => {
+                run.bubble = Some(if s.trim().is_empty() {
+                    "Done.".to_string()
+                } else {
+                    s.clone()
+                });
+                (State::Done, s.clone(), None)
+            }
+            StopReason::Asked(q) => {
+                run.bubble = Some(q.clone());
+                (
+                    State::Done,
+                    "The agent has a question".to_string(),
+                    Some(q.clone()),
+                )
+            }
+            StopReason::Stopped => {
+                run.bubble = Some("Stopped at your request.".to_string());
+                (State::Done, "Stopped at your request".to_string(), None)
+            }
+            other => {
+                run.bubble = Some(other.describe());
+                (State::Error, "Stopped".to_string(), Some(other.describe()))
+            }
         };
         let mut view = run.view(state, headline, detail);
         view.annotations.clear();

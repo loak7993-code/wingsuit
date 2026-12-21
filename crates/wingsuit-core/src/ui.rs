@@ -186,6 +186,8 @@ pub struct OverlayView {
     pub state: State,
     pub headline: String,
     pub detail: Option<String>,
+    /// The agent's latest message, drawn as a chat bubble under the status bar.
+    pub bubble: Option<String>,
     pub annotations: Vec<Annotation>,
     pub confirm: Option<ConfirmCard>,
     pub meter: Meter,
@@ -199,6 +201,7 @@ impl OverlayView {
             state: State::Idle,
             headline: String::new(),
             detail: None,
+            bubble: None,
             annotations: Vec::new(),
             confirm: None,
             meter: Meter::default(),
@@ -211,6 +214,7 @@ impl OverlayView {
             state,
             headline: headline.into(),
             detail,
+            bubble: None,
             annotations: Vec::new(),
             confirm: None,
             meter: Meter::default(),
@@ -283,7 +287,7 @@ impl Default for OverlayPrefs {
             theme: ThemeChoice::Auto,
             opacity: 0.92,
             font: String::new(),
-            font_size: 15.0,
+            font_size: 18.0,
         }
     }
 }

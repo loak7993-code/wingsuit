@@ -72,6 +72,12 @@ pub trait Platform: Send + Sync {
     /// Shows a card and waits for the operator's choice.
     async fn confirm(&self, card: &ConfirmCard) -> Result<ConfirmOption, PlatformError>;
 
+    /// Answers a pending [Self::confirm] from somewhere other than the overlay,
+    /// such as the chat window. Returns false when no decision is waiting.
+    fn answer(&self, _choice: ConfirmOption) -> bool {
+        false
+    }
+
     /// The overlay as last shown, for status reporting.
     fn last_view(&self) -> OverlayView {
         OverlayView::idle()

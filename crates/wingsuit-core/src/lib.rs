@@ -13,6 +13,7 @@ pub mod budget;
 pub mod config;
 pub mod frame;
 pub mod guard;
+pub mod ipc;
 pub mod keys;
 pub mod platform;
 pub mod policy;

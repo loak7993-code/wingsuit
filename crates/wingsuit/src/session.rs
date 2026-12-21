@@ -6,16 +6,18 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
-use wingsuit_core::agent::{Agent, AgentSettings, TaskReport, UserEvent};
+use wingsuit_core::agent::{Agent, AgentEvent, AgentSettings, TaskReport, UserEvent};
 use wingsuit_core::audit::Audit;
 use wingsuit_core::guard::Guard;
+use wingsuit_core::ipc::{ConfirmInfo, Speaker, Update};
 use wingsuit_core::platform::Platform;
 use wingsuit_core::platform::PlatformEvent;
 use wingsuit_core::policy::Policy;
 use wingsuit_core::provenance::Request;
 use wingsuit_core::provider::{ChatMessage, ChatProvider};
+use wingsuit_core::ui::State as OverlayState;
 
-use crate::ipc::{Command, Update};
+use crate::ipc::Command;
 
 /// Everything a session needs.
 pub struct SessionParts {
@@ -30,6 +32,8 @@ pub struct SessionParts {
 struct Running {
     handle: JoinHandle<TaskReport>,
     events: mpsc::Sender<UserEvent>,
+    /// What the agent says out loud, for the chat transcript.
+    says: Option<mpsc::Receiver<AgentEvent>>,
     started: Instant,
 }
 
@@ -55,8 +59,13 @@ pub async fn serve(
     let start = |history: Vec<ChatMessage>,
                  text: String,
                  source: wingsuit_core::provenance::Source|
-     -> (JoinHandle<TaskReport>, mpsc::Sender<UserEvent>) {
+     -> (
+        JoinHandle<TaskReport>,
+        mpsc::Sender<UserEvent>,
+        mpsc::Receiver<AgentEvent>,
+    ) {
         let (tx, rx) = mpsc::channel(32);
+        let (say_tx, say_rx) = mpsc::channel(64);
         let mut agent = Agent::new(
             Arc::clone(&platform),
             Arc::clone(&provider),
@@ -64,6 +73,7 @@ pub async fn serve(
             audit.clone(),
             rx,
         )
+        .with_events(say_tx)
         .with_settings(settings.clone());
         if let Some(g) = &guard {
             agent = agent.with_model_guard(Arc::clone(g));
@@ -73,7 +83,7 @@ pub async fn serve(
                 .run_with_history(Request { text, source }, history)
                 .await
         });
-        (handle, tx)
+        (handle, tx, say_rx)
     };
 
     loop {
@@ -83,28 +93,57 @@ pub async fn serve(
                     Some(c) => c,
                     None => break,
                 };
-                match (cmd, &running) {
-                    (Command::Quit, _) => break,
-                    (Command::Status, _) => { let _ = updates.send(status(&platform, running.as_ref(), paused)); }
-                    (Command::Run { text, source }, None) => {
-                        let (handle, events) = start(std::mem::take(&mut history), text, source.into());
-                        running = Some(Running { handle, events, started: Instant::now() });
-                        paused = false;
+                let Some(run) = running.as_mut() else {
+                    match cmd {
+                        Command::Quit => break,
+                        Command::Status => { let _ = updates.send(status(&platform, None, paused)); }
+                        Command::Run { text, source } => {
+                            let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false });
+                            let (handle, events, says) = start(std::mem::take(&mut history), text, source.into());
+                            running = Some(Running { handle, events, says: Some(says), started: Instant::now() });
+                            paused = false;
+                        }
+                        Command::Steer { .. } => { let _ = updates.send(Update::Log { message: "nothing is running; your next message starts a task".into() }); }
+                        Command::Stop => { let _ = updates.send(Update::Log { message: "nothing is running".into() }); }
+                        Command::Confirm { .. } => { let _ = updates.send(Update::Log { message: "nothing is waiting for an answer".into() }); }
+                        Command::Pause | Command::Resume => {}
                     }
-                    (Command::Run { text, source } | Command::Steer { text, source }, Some(run)) => {
+                    continue;
+                };
+                match cmd {
+                    Command::Quit => break,
+                    Command::Status => { let _ = updates.send(status(&platform, running.as_ref(), paused)); }
+                    Command::Run { text, source } | Command::Steer { text, source } => {
+                        let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false });
                         let _ = run.events.send(UserEvent::Steer { text, source: source.into() }).await;
                     }
-                    (Command::Stop, Some(run)) => { let _ = run.events.send(UserEvent::Stop).await; }
-                    (Command::Stop, None) => { let _ = updates.send(Update::Log { message: "nothing is running".into() }); }
-                    (Command::Pause, Some(run)) => { let _ = run.events.send(UserEvent::Pause).await; paused = true; }
-                    (Command::Resume, Some(run)) => { let _ = run.events.send(UserEvent::Resume).await; paused = false; }
-                    (Command::Steer { .. }, None) => { let _ = updates.send(Update::Log { message: "nothing is running; use run".into() }); }
-                    (Command::Pause, None) | (Command::Resume, None) => {}
+                    Command::Stop => { let _ = run.events.send(UserEvent::Stop).await; }
+                    Command::Pause => { let _ = run.events.send(UserEvent::Pause).await; paused = true; }
+                    Command::Resume => { let _ = run.events.send(UserEvent::Resume).await; paused = false; }
+                    Command::Confirm { choice } => {
+                        if platform.answer(choice) {
+                            // Take the card off the overlay; the agent's next view replaces this.
+                            let mut view = platform.last_view();
+                            view.confirm = None;
+                            view.state = OverlayState::Thinking;
+                            view.headline = format!("{}: continuing", choice.label());
+                            let _ = platform.show(&view).await;
+                        } else {
+                            let _ = updates.send(Update::Log { message: "nothing is waiting for an answer".into() });
+                        }
+                    }
+                }
+            }
+            said = next_say(running.as_mut()), if running.is_some() => {
+                match said {
+                    Some(line) => { let _ = updates.send(transcript_line(line)); }
+                    // The agent is gone and its channel closed: stop asking, or the loop would spin.
+                    None => { if let Some(run) = running.as_mut() { run.says = None; } }
                 }
             }
             _ = ticker.tick(), if running.is_some() => {
                 for event in platform_events(&platform) {
-                    let Some(run) = &running else { break };
+                    let Some(run) = running.as_mut() else { break };
                     match event {
                         PlatformEvent::Stop => { let _ = run.events.send(UserEvent::Stop).await; }
                         PlatformEvent::TogglePause => {
@@ -116,7 +155,14 @@ pub async fn serve(
                     }
                 }
                 let _ = updates.send(status(&platform, running.as_ref(), paused));
-                if !running.as_ref().is_some_and(|r| r.handle.is_finished()) {
+                let Some(run) = running.as_mut() else { continue };
+                // The agent's last words can still be in the queue when the task ends.
+                if let Some(says) = run.says.as_mut() {
+                    while let Ok(said) = says.try_recv() {
+                        let _ = updates.send(transcript_line(said));
+                    }
+                }
+                if !run.handle.is_finished() {
                     continue;
                 }
                 let Some(done) = running.take() else { continue };
@@ -138,7 +184,6 @@ pub async fn serve(
                     duration_seconds: report.duration.as_secs_f64(),
                 });
                 history = report.history;
-                running = None;
                 paused = false;
             }
         }
@@ -147,6 +192,26 @@ pub async fn serve(
         run.handle.abort();
     }
     Ok(())
+}
+
+/// The agent's next spoken line, or never when no task runs.
+async fn next_say(running: Option<&mut Running>) -> Option<AgentEvent> {
+    match running.and_then(|run| run.says.as_mut()) {
+        Some(says) => says.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn transcript_line(said: AgentEvent) -> Update {
+    let (text, final_line) = match said {
+        AgentEvent::Say(text) => (text, false),
+        AgentEvent::Ask(text) | AgentEvent::Done(text) | AgentEvent::Failed(text) => (text, true),
+    };
+    Update::Message {
+        speaker: Speaker::Agent,
+        text,
+        final_line,
+    }
 }
 
 fn status(platform: &Arc<dyn Platform>, running: Option<&Running>, paused: bool) -> Update {
@@ -166,10 +231,101 @@ fn status(platform: &Arc<dyn Platform>, running: Option<&Running>, paused: bool)
         max_steps: view.meter.max_steps,
         elapsed_seconds: running.map(|r| r.started.elapsed().as_secs()).unwrap_or(0),
         paused,
+        confirm: view.confirm.as_ref().map(ConfirmInfo::from),
     }
 }
 
 /// Platform events, mapped to what the session understands.
 fn platform_events(platform: &Arc<dyn Platform>) -> Vec<PlatformEvent> {
     platform.poll_events()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::Voice;
+    use wingsuit_core::platform::FakePlatform;
+    use wingsuit_core::provider::ScriptedProvider;
+    use wingsuit_core::ui::ConfirmOption;
+
+    /// Collects updates until one matches, or times out.
+    async fn until(
+        updates: &mut broadcast::Receiver<Update>,
+        done: impl Fn(&Update) -> bool,
+    ) -> Vec<Update> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        loop {
+            let update = tokio::time::timeout_at(deadline, updates.recv())
+                .await
+                .expect("the session went quiet")
+                .unwrap();
+            let stop = done(&update);
+            seen.push(update);
+            if stop {
+                return seen;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_relays_the_conversation_and_guards_answers() {
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (updates_tx, mut updates) = broadcast::channel::<Update>(256);
+        let parts = SessionParts {
+            platform: Arc::new(FakePlatform::new(320, 200)),
+            provider: Arc::new(ScriptedProvider::new([
+                r#"{"thought":"look","actions":[{"do":"say","text":"Opening it."}]}"#,
+                r#"{"thought":"ok","actions":[{"do":"done","summary":"All set"}]}"#,
+            ])),
+            guard: None,
+            policy: Policy::default(),
+            audit: Audit::disabled(),
+            settings: AgentSettings::default(),
+        };
+        let serve = tokio::spawn(serve(parts, cmd_rx, updates_tx.clone()));
+        cmd_tx
+            .send(Command::Run {
+                text: "open it".into(),
+                source: Voice::Operator,
+            })
+            .await
+            .unwrap();
+        let seen = until(&mut updates, |u| matches!(u, Update::Done { .. })).await;
+        let said: Vec<(Speaker, String)> = seen
+            .iter()
+            .filter_map(|u| match u {
+                Update::Message { speaker, text, .. } => Some((*speaker, text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                (Speaker::User, "open it".into()),
+                (Speaker::Agent, "Opening it.".into()),
+                (Speaker::Agent, "All set".into()),
+            ]
+        );
+        assert!(
+            seen.iter()
+                .any(|u| matches!(u, Update::Done { steps: 2, .. }))
+        );
+
+        // Nothing is waiting: an answer is refused in words, not dropped.
+        cmd_tx
+            .send(Command::Confirm {
+                choice: ConfirmOption::Approve,
+            })
+            .await
+            .unwrap();
+        let seen = until(&mut updates, |u| matches!(u, Update::Log { .. })).await;
+        assert!(matches!(
+            seen.last(),
+            Some(Update::Log { message }) if message.contains("nothing is waiting")
+        ));
+
+        cmd_tx.send(Command::Quit).await.unwrap();
+        serve.await.unwrap().unwrap();
+    }
 }

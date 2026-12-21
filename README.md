@@ -54,8 +54,10 @@ Then, in order of how much they touch your machine:
     wingsuit demo --live           # your model drives the fake mail app
     wingsuit selftest              # your desktop: capture, pointer, overlay. Two consent prompts.
     wingsuit selftest --typing --overlay
+    wingsuit chat                  # the chat window; starts the session when none runs
+    wingsuit bubble                # the quick bubble: type, Enter, it is gone
     wingsuit run "open System Settings and go to the Display page"
-    wingsuit listen                # a session you can talk to from anywhere
+    wingsuit listen                # the session alone
 
 With `wingsuit listen` running, other terminals or shortcuts can drive it:
 
@@ -67,6 +69,20 @@ With `wingsuit listen` running, other terminals or shortcuts can drive it:
 
 Bind `wingsuit stop` to a global shortcut (System Settings, Shortcuts, Add
 Command) so stopping the agent never depends on the agent.
+
+`wingsuit chat` is the place to talk: your lines on the right, the agent's on the
+left, Approve and Deny when a decision is waiting, Pause and Stop in the header.
+The session runs in the background and outlives the window; if it is missing the
+window starts it, and if it dies the window brings it back.
+
+The bubble is the same input as a pill at the bottom of the screen. Type, press
+Enter, and it goes away while the agent works; the bar at the top of the screen
+shows what the agent says. Bind `wingsuit bubble` to a shortcut (System
+Settings, Shortcuts, Add New, Command) to open it from anywhere, or press "Bind
+Super+Space to the bubble" in the window and accept KDE's dialog, once per launch.
+
+`wingsuit console` remains for terminals: tasks on Enter, `:pause`,
+`:resume`, `:stop`, `:approve` and `:deny`.
 
 ## How a task runs
 
@@ -95,10 +111,39 @@ Command) so stopping the agent never depends on the agent.
 | Overlay rendering and theme blending | verified | 11 tests; contrast is computed, not eyeballed; frames inspected in the demo video |
 | Real model end to end on the fake app | verified | `wingsuit demo --live` with glm-5.4: 2 steps, 3 actions, the send gate asked, 13 s |
 | Capture, KWin bridge, pointer injection, overlay on a live Plasma session | verified | `wingsuit selftest` on Plasma 6.7: 1920x1080 frames, the compositor confirmed the pointer moved, the overlay appears in the capture |
+| Chat window and bubble | verified without touching the pointer | Rune's headless runner: snapshots of the conversation, decision, offline and bubble states in both themes; a script that types a task and presses Enter in each window, and taps Send, with a stand-in session logging every command it received; a live run on the desktop that received all transcript lines and a decision card over the real socket; the window restarting a quit session exactly once |
+| Text contrast in the chat window | verified | 7.4:1 or more for every text and fill pair in both themes, computed in a test, with the ink on the accent colour chosen by measurement |
+| Global hotkey through KDE's portal | not verified | the registration call runs and reports its result; the KDE consent dialog was not exercised, because it needs a click and the desktop was in use. `wingsuit bubble` on a System Settings shortcut needs no portal |
 | KWin bridge and overlay on a real compositor, without a desktop | verified | `dev/nested-kwin.sh` runs the probe inside a private nested KWin |
 | Keyboard injection on the live desktop | not verified | the test window could not get focus while a game held it; `wingsuit selftest --typing` runs the check when it can |
 | GNOME, wlroots compositors, X11 | not tested | the code paths exist but were only run on KDE Plasma 6.7 |
 | Windows, macOS | not written | the platform layer is a trait; nothing is claimed |
+
+## Speed
+
+Measured on December 21 in the evening against the Z.ai coding endpoint, with
+the same screenshot and prompt (`dev/bench.py` in the repository runs it again):
+
+| What | Time |
+|---|---|
+| One call, glm-5.3-flash, thinking off | 2.3 to 3.4 s per step |
+| One call, glm-5.4, thinking off | 3.0 to 4.6 s per step |
+| A text-only request, no screenshot | 1.7 to 3.4 s to the first token |
+| Screenshot at 1280, 960, 768, 640 or 512 px | differences below the run-to-run noise |
+| The demo task with glm-5.3-flash | 6.9 s (one step, three actions), 9.9 s, 11.3 s |
+
+The endpoint is the limit: most of a step is waiting for the first token, and
+neither a smaller screenshot nor a shorter prompt moves it. Thinking off makes
+the reply shorter and the model less likely to wander; it does not remove the
+wait. `thinking.type = "disabled"` still produced a few hundred characters of
+reasoning on some calls.
+
+For comparison, Skydive's "fastest" figure is 327 clicks a minute, 175 ms per
+click. That is 14 times faster than one call to this endpoint, so it cannot be a
+model call per click. Numbers like that need a local fast path: a small
+grounding model on the GPU for sub-second looks, or a reflex loop where the
+model names a target once and a local tracker clicks it at frame rate. Both are
+on the roadmap; neither is written.
 
 ## Configuration
 
@@ -128,13 +173,16 @@ and the managed policy format.
     crates/wingsuit-overlay    theme blender and renderer for the status bar and decision card
     crates/wingsuit-platform   Linux backends: portals, PipeWire capture, libei input, KWin bridge, overlay shell
     crates/wingsuit            the command line
+    crates/wingsuit-chat       the chat window and the bubble (Rune)
     dev/nested-kwin.sh         runs the probe inside a private nested KWin, no desktop needed
 
 ## Roadmap
 
-Voice input with push-to-talk and optional speaker verification, a portal
-GlobalShortcuts binding, text input on the overlay, AT-SPI context for apps
-with sparse pixels, GNOME and wlroots testing, an X11 backend, packaging.
+A fast path for repeat clicks: a local grounding model for sub-second looks and
+a reflex loop for targets the model has already named. Voice input with
+push-to-talk and optional speaker verification, text input on the overlay,
+AT-SPI context for apps with sparse pixels, GNOME and wlroots testing, an X11
+backend, packaging.
 
 ## License
 

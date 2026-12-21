@@ -87,6 +87,11 @@ The built-in rules always run and need no model.
 - If the compositor reports that the pointer is not where the agent left it,
   the task pauses until you resume.
 - `wingsuit stop` and the overlay's Stop button end the task immediately.
+- The chat window and the bubble are clients of the same local socket as the
+  command line (`$XDG_RUNTIME_DIR/wingsuit.sock`, writable by your user only).
+  They can send tasks, pause, stop and answer a waiting decision; whoever
+  answers first, the overlay or a client, decides. Only one session can run at
+  a time: a second `wingsuit listen` steps aside.
 
 ## 7. Budgets
 

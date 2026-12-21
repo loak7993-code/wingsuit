@@ -103,6 +103,9 @@ pub enum Update {
         /// Set while the agent waits for the operator's decision.
         #[serde(default)]
         confirm: Option<ConfirmInfo>,
+        /// The window the agent would look at now. Empty when that is unknown.
+        #[serde(default)]
+        window: String,
     },
     /// A line of conversation: what you asked for, or what the agent says.
     Message {
@@ -151,6 +154,7 @@ impl Update {
                 elapsed_seconds,
                 paused,
                 confirm,
+                window,
             } => {
                 let pause = if *paused { " (paused)" } else { "" };
                 let waiting = if confirm.is_some() {
@@ -158,8 +162,13 @@ impl Update {
                 } else {
                     ""
                 };
+                let looking = if window.is_empty() {
+                    String::new()
+                } else {
+                    format!("  looking at: {window}")
+                };
                 format!(
-                    "[{state}{pause}{waiting}] {headline}  step {step}/{max_steps}, {elapsed_seconds}s"
+                    "[{state}{pause}{waiting}] {headline}  step {step}/{max_steps}, {elapsed_seconds}s{looking}"
                 )
             }
             Update::Message { speaker, text, .. } => match speaker {
@@ -249,6 +258,7 @@ mod tests {
             max_steps: 40,
             elapsed_seconds: 9,
             paused: false,
+            window: String::new(),
             confirm: Some(ConfirmInfo {
                 title: "Send an email?".into(),
                 body: "click Send".into(),

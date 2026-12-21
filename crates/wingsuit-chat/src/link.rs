@@ -108,6 +108,7 @@ impl Shared {
                 elapsed_seconds,
                 paused,
                 confirm,
+                ..
             } => {
                 self.state = state;
                 self.headline = headline;
@@ -259,6 +260,10 @@ impl Link {
     /// Changes the shared picture.
     pub fn edit(&self, f: impl FnOnce(&mut Shared)) {
         f(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub fn busy(&self) -> bool {
+        self.picture(|s| s.busy())
     }
 
     pub fn paused(&self) -> bool {

@@ -75,6 +75,13 @@ left, Approve and Deny when a decision is waiting, Pause and Stop in the header.
 It shows the conversation and nothing else; a reply the agent gave in one step
 appears once. Steps, tokens and timings go to `wingsuit console`,
 `wingsuit status` and the audit trail.
+
+Typing in the window makes it the focused window, so the agent does not treat it
+as the window you meant: it keeps looking at the window you had in front, blanks
+wingsuit's own windows, and refuses to click under them. While a task runs the
+window minimizes and comes back when the agent is done or asks; set
+`WINGSUIT_CHAT_STAY=1` to keep it in place. `wingsuit status` names the window
+the agent would look at.
 The session runs in the background and outlives the window; if it is missing the
 window starts it, and if it dies the window brings it back.
 
@@ -114,6 +121,8 @@ Super+Space to the bubble" in the window and accept KDE's dialog, once per launc
 | Overlay rendering and theme blending | verified | 11 tests; contrast is computed, not eyeballed; frames inspected in the demo video |
 | Real model end to end on the fake app | verified | `wingsuit demo --live` with glm-5.4: 2 steps, 3 actions, the send gate asked, 13 s |
 | Capture, KWin bridge, pointer injection, overlay on a live Plasma session | verified | `wingsuit selftest` on Plasma 6.7: 1920x1080 frames, the compositor confirmed the pointer moved, the overlay appears in the capture |
+| Agent looks past wingsuit's own window when it has focus | verified | a unit test on the window list; live, `wingsuit status` named the window in front while the chat window was open |
+| Chat window minimizing during a task | not verified | it needs a real task, which moves the pointer |
 | Chat window and bubble | verified without touching the pointer | Rune's headless runner: snapshots of the conversation, decision, offline and bubble states in both themes; a script that types a task and presses Enter in each window, and taps Send, with a stand-in session logging every command it received; a live run on the desktop that received all transcript lines and a decision card over the real socket; the window restarting a quit session exactly once |
 | Text contrast in the chat window | verified | 7.4:1 or more for every text and fill pair in both themes, computed in a test, with the ink on the accent colour chosen by measurement |
 | Global hotkey through KDE's portal | not verified | the registration call runs and reports its result; the KDE consent dialog was not exercised, because it needs a click and the desktop was in use. `wingsuit bubble` on a System Settings shortcut needs no portal |

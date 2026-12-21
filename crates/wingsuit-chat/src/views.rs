@@ -93,8 +93,13 @@ pub struct Chat {
     pub inbox: Arc<Inbox>,
     pub input: TextEdit,
     pub bubble: AppHandle<Bubble>,
+    pub me: AppHandle<Chat>,
     /// What the footer says about the global hotkey.
     pub hotkey: Option<String>,
+    /// A task was running at the previous poll.
+    was_busy: bool,
+    /// We minimized the window for the agent and have not brought it back.
+    stepped_aside: bool,
 }
 
 pub fn chat_app(link: Arc<Link>, inbox: Arc<Inbox>, bubble: AppHandle<Bubble>) -> App<Chat> {
@@ -116,23 +121,27 @@ pub fn chat_app(link: Arc<Link>, inbox: Arc<Inbox>, bubble: AppHandle<Bubble>) -
             chat_view,
         )
     };
-    App::new(spec)
-        .init(move || {
-            let mut input = TextEdit::new("");
-            input.focused = true;
-            Chat {
-                link,
-                inbox,
-                input,
-                bubble,
-                hotkey: None,
-            }
-        })
-        .on_close_request(|_s: &mut Chat, tx: &mut Tx| {
-            // The bubble lives in this process, so closing the chat window ends the app.
-            tx.quit();
-            CloseResponse::Close
-        })
+    let app = App::new(spec);
+    let me = app.handle();
+    app.init(move || {
+        let mut input = TextEdit::new("");
+        input.focused = true;
+        Chat {
+            me,
+            link,
+            inbox,
+            input,
+            bubble,
+            hotkey: None,
+            was_busy: false,
+            stepped_aside: false,
+        }
+    })
+    .on_close_request(|_s: &mut Chat, tx: &mut Tx| {
+        // The bubble lives in this process, so closing the chat window ends the app.
+        tx.quit();
+        CloseResponse::Close
+    })
 }
 
 fn chat_poll(s: &mut Chat, _time: f64, _tx: &mut Tx) -> bool {
@@ -155,6 +164,20 @@ fn chat_poll(s: &mut Chat, _time: f64, _tx: &mut Tx) -> bool {
         });
         let _ = std::fs::write(path, dump);
     }
+    // While the agent works the window steps aside, so it never covers what
+    // the agent looks at or takes one of its clicks. It comes back at the end.
+    let busy = s.link.busy();
+    if std::env::var_os("WINGSUIT_CHAT_STAY").is_none() {
+        if busy && !s.was_busy {
+            s.me.minimize();
+            s.stepped_aside = true;
+        } else if !busy && s.stepped_aside {
+            s.me.show();
+            s.me.focus();
+            s.stepped_aside = false;
+        }
+    }
+    s.was_busy = busy;
     for signal in signals {
         if let Signal::Hotkey(result) = signal {
             s.hotkey = Some(match result {

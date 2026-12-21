@@ -272,8 +272,11 @@ impl Renderer {
         let stop = Rect::new(bar.right() - pad as i32 - btn_w, btn_y, btn_w, btn_h);
         let pause = Rect::new(stop.x - (6.0 * s) as i32 - btn_w, btn_y, btn_w, btn_h);
         layout.bar = Some(bar);
-        layout.stop = Some(stop);
-        layout.pause = Some(pause);
+        // Once the task is over there is nothing left to pause or stop.
+        if !matches!(view.state, State::Done | State::Error) {
+            layout.stop = Some(stop);
+            layout.pause = Some(pause);
+        }
 
         if let Some(card) = &view.confirm {
             let inset = pad * 1.6;

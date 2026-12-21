@@ -74,6 +74,8 @@ The built-in rules always run and need no model.
 - Frames go only to the endpoint you configured. `providers.allow_cloud = false`
   keeps them on the machine; `providers.allowed_hosts` names the only hosts
   allowed to receive them.
+- wingsuit's own windows (the chat window, the bubble) are always blanked, and
+  a click that would land on one is refused instead of sent.
 - Frames are never written to disk unless you set `audit.screenshots`.
 
 ## 6. Watching and interrupting

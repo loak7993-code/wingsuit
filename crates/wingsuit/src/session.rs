@@ -96,7 +96,7 @@ pub async fn serve(
                 let Some(run) = running.as_mut() else {
                     match cmd {
                         Command::Quit => break,
-                        Command::Status | Command::Watch => { let _ = updates.send(status(&platform, None, paused)); }
+                        Command::Status | Command::Watch => { let _ = updates.send(status(&platform, None, paused).await); }
                         Command::Run { text, source } => {
                             let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false, end: None });
                             let (handle, events, says) = start(std::mem::take(&mut history), text, source.into());
@@ -112,7 +112,7 @@ pub async fn serve(
                 };
                 match cmd {
                     Command::Quit => break,
-                    Command::Status | Command::Watch => { let _ = updates.send(status(&platform, running.as_ref(), paused)); }
+                    Command::Status | Command::Watch => { let _ = updates.send(status(&platform, running.as_ref(), paused).await); }
                     Command::Run { text, source } | Command::Steer { text, source } => {
                         let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false, end: None });
                         let _ = run.events.send(UserEvent::Steer { text, source: source.into() }).await;
@@ -154,7 +154,7 @@ pub async fn serve(
                         PlatformEvent::OverlayFailed(e) => { let _ = updates.send(Update::Log { message: format!("overlay problem: {e}"), detail: false }); }
                     }
                 }
-                let _ = updates.send(status(&platform, running.as_ref(), paused));
+                let _ = updates.send(status(&platform, running.as_ref(), paused).await);
                 let Some(run) = running.as_mut() else { continue };
                 // The agent's last words can still be in the queue when the task ends.
                 if let Some(says) = run.says.as_mut() {
@@ -217,9 +217,15 @@ fn transcript_line(said: AgentEvent) -> Update {
     }
 }
 
-fn status(platform: &Arc<dyn Platform>, running: Option<&Running>, paused: bool) -> Update {
+async fn status(platform: &Arc<dyn Platform>, running: Option<&Running>, paused: bool) -> Update {
     let view = platform.last_view();
+    let window = platform
+        .focused_window()
+        .await
+        .map(|w| w.label())
+        .unwrap_or_default();
     Update::Status {
+        window,
         state: if running.is_some() {
             view.state.label().to_string()
         } else {

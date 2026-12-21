@@ -60,16 +60,45 @@ pub struct KWinWindow {
     pub pid: u32,
 }
 
+/// Windows that belong to wingsuit itself: the chat window, the bubble.
+pub fn is_ours(window: &KWinWindow) -> bool {
+    window.cls.starts_with("wingsuit")
+}
+
 #[derive(Debug, Default)]
 pub struct KWinState {
     pub windows: Vec<KWinWindow>,
     pub cursor: Option<(f64, f64)>,
     pub updated: Option<Instant>,
+    /// The last active window that was not ours. Our chat window takes focus
+    /// whenever the operator types into it; the agent keeps looking at the
+    /// window that was in front before that.
+    pub last_foreign_active: Option<KWinWindow>,
 }
 
 impl KWinState {
+    /// The window KWin says is active.
     pub fn active(&self) -> Option<&KWinWindow> {
         self.windows.iter().find(|w| w.active)
+    }
+
+    /// The window the agent should treat as focused: the active one when it is
+    /// not ours, else the last one of the operator's that was.
+    pub fn focused(&self) -> Option<&KWinWindow> {
+        match self.active() {
+            Some(window) if !is_ours(window) => Some(window),
+            _ => self
+                .last_foreign_active
+                .as_ref()
+                .filter(|last| self.windows.iter().any(|w| w.id == last.id)),
+        }
+    }
+
+    /// Called whenever the window list changes.
+    pub fn note_active(&mut self) {
+        if let Some(window) = self.windows.iter().find(|w| w.active && !is_ours(w)) {
+            self.last_foreign_active = Some(window.clone());
+        }
     }
 }
 
@@ -114,6 +143,7 @@ impl Bridge {
         };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.windows = windows;
+        state.note_active();
         state.updated = Some(Instant::now());
     }
 
@@ -370,6 +400,40 @@ impl Drop for KWinBridge {
 #[cfg(test)]
 mod tests {
 
+    fn window(id: &str, cls: &str, active: bool) -> KWinWindow {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "cls": cls, "title": id, "x": 0, "y": 0, "w": 10, "h": 10, "active": active
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_agent_keeps_looking_at_the_operators_window_when_ours_takes_focus() {
+        let mut state = KWinState {
+            windows: vec![
+                window("a", "org.kde.kate", true),
+                window("b", "dolphin", false),
+            ],
+            ..KWinState::default()
+        };
+        state.note_active();
+        assert_eq!(state.focused().map(|w| w.id.as_str()), Some("a"));
+
+        // The operator types a task into the chat window: it becomes active.
+        state.windows = vec![
+            window("a", "org.kde.kate", false),
+            window("b", "dolphin", false),
+            window("c", "wingsuit-chat", true),
+        ];
+        state.note_active();
+        assert_eq!(state.active().map(|w| w.id.as_str()), Some("c"));
+        assert_eq!(state.focused().map(|w| w.id.as_str()), Some("a"));
+
+        // Kate is closed: nothing of the operator's is remembered any more.
+        state.windows.retain(|w| w.id != "a");
+        assert_eq!(state.focused(), None);
+    }
+
     #[test]
     fn half_pixel_geometry_and_odd_entries_survive() {
         let json = r#"[
@@ -402,7 +466,7 @@ mod tests {
         let state = KWinState {
             windows,
             cursor: Some((1.0, 2.0)),
-            updated: None,
+            ..KWinState::default()
         };
         assert_eq!(
             state.active().map(|w| w.cls.as_str()),

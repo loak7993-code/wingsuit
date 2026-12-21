@@ -262,11 +262,35 @@ impl LinuxPlatform {
         }
     }
 
+    /// True when a point of the captured output lies inside one of wingsuit's
+    /// own windows. A click there would land on wingsuit instead of the app.
+    fn under_own_window(&self, x: f64, y: f64) -> bool {
+        let Some(state) = self.kwin_state() else {
+            return false;
+        };
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        let (sx, sy) = (x + self.stream_pos.0 as f64, y + self.stream_pos.1 as f64);
+        s.windows
+            .iter()
+            .filter(|w| !w.minimized && kwin::is_ours(w))
+            .any(|w| {
+                sx >= w.x as f64
+                    && sx < (w.x + w.w) as f64
+                    && sy >= w.y as f64
+                    && sy < (w.y + w.h) as f64
+            })
+    }
+
     fn eis_err(&self, e: crate::eis::EisError) -> PlatformError {
         PlatformError::Failed(e.to_string())
     }
 
     async fn click(&self, x: f64, y: f64, button: u32) -> Result<(), PlatformError> {
+        if self.under_own_window(x, y) {
+            return Err(PlatformError::Failed(
+                "that point is under a wingsuit window, which would take the click itself".into(),
+            ));
+        }
         self.eis.move_to(x, y).map_err(|e| self.eis_err(e))?;
         tokio::time::sleep(self.hover).await;
         self.eis.button(button, true).map_err(|e| self.eis_err(e))?;
@@ -421,7 +445,7 @@ impl Platform for LinuxPlatform {
         };
         let frame = self.frame_now()?;
         let s = state.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(s.active()
+        Ok(s.focused()
             .map(|w| self.map_window(w, &frame))
             .unwrap_or_default())
     }
@@ -433,9 +457,16 @@ impl Platform for LinuxPlatform {
         let frame = self.frame_now()?;
         let s = state.lock().unwrap_or_else(|e| e.into_inner());
         let bounds = Rect::new(0, 0, frame.width as i32, frame.height as i32);
+        let focused = s.focused().map(|w| w.id.as_str());
         Ok(s.windows
             .iter()
-            .filter(|w| !w.active && !w.minimized)
+            .filter(|w| !w.minimized)
+            .filter(|w| match focused {
+                // Everything but the window the agent looks at covers something, ours included.
+                Some(id) => w.id != id,
+                // Nothing to look at in particular: hide only our own windows.
+                None => kwin::is_ours(w),
+            })
             .map(|w| self.map_window(w, &frame).geometry.unwrap_or_default())
             .map(|r| r.intersection(&bounds))
             .filter(|r| !r.is_empty())
@@ -490,6 +521,12 @@ impl Platform for LinuxPlatform {
             Action::Drag { from, to, .. } => {
                 let (ax, ay) = self.to_logical(*from, geom)?;
                 let (bx, by) = self.to_logical(*to, geom)?;
+                if self.under_own_window(ax, ay) {
+                    return Err(PlatformError::Failed(
+                        "that point is under a wingsuit window, which would take the click itself"
+                            .into(),
+                    ));
+                }
                 self.eis.move_to(ax, ay).map_err(|e| self.eis_err(e))?;
                 tokio::time::sleep(self.hover).await;
                 self.eis

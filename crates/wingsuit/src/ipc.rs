@@ -206,6 +206,7 @@ mod tests {
                         elapsed_seconds: 0,
                         paused: false,
                         confirm: None,
+                        window: String::new(),
                     });
                 }
                 Command::Run { text, .. } => {

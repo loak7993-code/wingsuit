@@ -7,7 +7,7 @@ import sys
 import time
 import urllib.request
 
-KEY = open("/home/joey/.config/wingsuit/api_key").read().strip()
+KEY = open(os.path.expanduser("~/.config/wingsuit/api_key")).read().strip()
 URL = "https://api.z.ai/api/coding/paas/v4/chat/completions"
 IMAGE = base64.b64encode(open(sys.argv[1], "rb").read()).decode()
 RUNS = int(sys.argv[2]) if len(sys.argv) > 2 else 3

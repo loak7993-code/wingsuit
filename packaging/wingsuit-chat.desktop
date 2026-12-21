@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=wingsuit
+Comment=Desktop agent you can watch, steer and stop
+Exec=wingsuit chat
+Icon=wingsuit
+Terminal=false
+Categories=Utility;
+StartupWMClass=wingsuit-chat

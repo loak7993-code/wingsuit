@@ -6,7 +6,7 @@ import sys
 import time
 import urllib.request
 
-KEY = open("/home/joey/.config/wingsuit/api_key").read().strip()
+KEY = open(os.path.expanduser("~/.config/wingsuit/api_key")).read().strip()
 URL = "https://api.z.ai/api/coding/paas/v4/chat/completions"
 SYSTEM = (
     "You are wingsuit, a desktop agent. You see one screenshot and answer with exactly one JSON object: "

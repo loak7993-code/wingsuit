@@ -1,0 +1,31 @@
+[package]
+name = "wingsuit-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux desktop backends for wingsuit: capture, input injection, focus tracking, overlay"
+
+[dependencies]
+wingsuit-core = { workspace = true }
+wingsuit-overlay = { workspace = true }
+tokio = { workspace = true }
+ashpd = { workspace = true }
+reis = { workspace = true }
+pipewire = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+wayland-protocols-wlr = { workspace = true }
+zbus = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+libc = { workspace = true }
+enumflags2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+anyhow = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

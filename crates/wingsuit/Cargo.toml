@@ -1,0 +1,29 @@
+[package]
+name = "wingsuit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A local-first, policy-gated desktop agent you can watch and steer"
+
+[[bin]]
+name = "wingsuit"
+path = "src/main.rs"
+
+[dependencies]
+wingsuit-core = { workspace = true }
+wingsuit-overlay = { workspace = true }
+wingsuit-platform = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tiny-skia = { workspace = true }
+image = { workspace = true }
+cosmic-text = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

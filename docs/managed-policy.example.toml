@@ -1,0 +1,34 @@
+# Managed policy for wingsuit.
+# Install at /etc/xdg/wingsuit/policy.toml (mode 0644, owned by root).
+# Every field can only tighten the user's own configuration; nothing here
+# can loosen it. Drop the fields you do not need.
+
+version = 1
+
+# Users may pick anything at or below this: off < advise < assist.
+mode_max = "assist"
+
+# Frames may only go to endpoints on this machine.
+allow_cloud = false
+
+# Voices can never start tasks, whatever the user sets.
+audio_can_authorize = false
+open_mic_allowed = false
+
+# A second model reviews every step.
+guard_min = "always"
+
+# Every step is confirmed.
+step_mode_min = true
+
+# Merge extra entries into the user's deny list.
+apps_deny = ["*bank*", "*wallet*", "steam*", "org.mozilla.firefox"]
+
+# Never spend more than this per task (USD).
+max_cost_usd = 1.0
+
+[gates_min]
+send = "confirm"
+purchase = "deny"
+delete = "deny"
+system = "deny"

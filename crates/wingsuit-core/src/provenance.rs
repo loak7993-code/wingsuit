@@ -1,0 +1,65 @@
+//! Provenance of instructions. Wingsuit keeps a hard line between what the
+//! operator said and what the agent read or heard: screen text and unverified
+//! audio are data, never commands.
+
+use serde::{Deserialize, Serialize};
+
+/// Where an instruction came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// Typed by the operator, or spoken while holding the push-to-talk key.
+    Operator,
+    /// Heard by an open microphone. `verified` is set only when speaker
+    /// verification matched the enrolled voice.
+    Voice { verified: bool },
+    /// Read from the screen. Never trusted.
+    Screen,
+    /// Produced by the model on its own initiative.
+    Model,
+}
+
+impl Source {
+    /// Whether this source may start tasks and pre-approve risk classes.
+    pub fn trusted(&self) -> bool {
+        matches!(self, Source::Operator)
+    }
+
+    pub fn is_voice(&self) -> bool {
+        matches!(self, Source::Voice { .. })
+    }
+
+    pub fn is_verified_voice(&self) -> bool {
+        matches!(self, Source::Voice { verified: true })
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Source::Operator => "the operator",
+            Source::Voice { verified: true } => "verified voice",
+            Source::Voice { verified: false } => "unverified voice",
+            Source::Screen => "screen content",
+            Source::Model => "the model",
+        }
+    }
+}
+
+/// A request for the agent, with its provenance attached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub text: String,
+    pub source: Source,
+}
+
+impl Request {
+    pub fn operator(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            source: Source::Operator,
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+}

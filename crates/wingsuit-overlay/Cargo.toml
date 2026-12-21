@@ -1,0 +1,17 @@
+[package]
+name = "wingsuit-overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Theme-aware overlay renderer and Wayland/X11 overlay shells for wingsuit"
+
+[dependencies]
+wingsuit-core = { workspace = true }
+tiny-skia = { workspace = true }
+cosmic-text = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+image = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"

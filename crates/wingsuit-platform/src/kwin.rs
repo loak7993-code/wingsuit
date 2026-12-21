@@ -1,0 +1,364 @@
+//! KDE bridge. KWin 6 exposes no Wayland protocol for window lists, so
+//! wingsuit loads a small script into the compositor (the route kdotool takes)
+//! that reports windows, focus and the cursor position over the session bus.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use serde::Deserialize;
+use zbus::object_server::InterfaceRef;
+use zbus::{Connection, interface, proxy};
+
+pub const BUS_NAME: &str = "dev.wingsuit.KWinBridge";
+const SCRIPT_NAME: &str = "wingsuit-bridge";
+
+#[derive(Debug, thiserror::Error)]
+pub enum KwinError {
+    #[error("{0}")]
+    Dbus(#[from] zbus::Error),
+    #[error("this is not a KDE Plasma session with KWin scripting ({0})")]
+    NotKde(String),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// A window as KWin sees it. Geometry is in logical screen pixels.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct KWinWindow {
+    pub id: String,
+    pub cls: String,
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub normal: bool,
+    #[serde(default)]
+    pub pid: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct KWinState {
+    pub windows: Vec<KWinWindow>,
+    pub cursor: Option<(f64, f64)>,
+    pub updated: Option<Instant>,
+}
+
+impl KWinState {
+    pub fn active(&self) -> Option<&KWinWindow> {
+        self.windows.iter().find(|w| w.active)
+    }
+}
+
+struct Bridge {
+    state: Arc<Mutex<KWinState>>,
+}
+
+/// KWin exposes camelCase member names, so each one is spelled out.
+#[proxy(interface = "org.kde.kwin.Scripting")]
+trait Scripting {
+    #[zbus(name = "loadScript")]
+    fn load_script(&self, path: &str, name: &str) -> zbus::Result<i32>;
+    /// Starts every loaded script; KWin 6 exposes no per-script start.
+    #[zbus(name = "start")]
+    fn start(&self) -> zbus::Result<()>;
+    #[zbus(name = "unloadScript")]
+    fn unload_script(&self, name: &str) -> zbus::Result<bool>;
+    #[zbus(name = "isScriptLoaded")]
+    fn is_script_loaded(&self, name: &str) -> zbus::Result<bool>;
+}
+
+#[interface(name = "dev.wingsuit.KWinBridge")]
+impl Bridge {
+    #[zbus(name = "windows")]
+    async fn windows(&mut self, json: String) {
+        match serde_json::from_str::<Vec<KWinWindow>>(&json) {
+            Ok(windows) => {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.windows = windows;
+                s.updated = Some(Instant::now());
+            }
+            Err(e) => tracing::warn!(error = %e, "kwin bridge received unparsable window data"),
+        }
+    }
+
+    /// Messages from the scripts, so failures inside the compositor are visible.
+    #[zbus(name = "log")]
+    async fn log(&mut self, message: String) {
+        tracing::info!(target: "wingsuit::kwin", "kwin script: {message}");
+    }
+
+    /// The script sends the position as "x,y" so the call does not depend on how KWin marshals numbers.
+    #[zbus(name = "cursor")]
+    async fn cursor(&mut self, position: String) {
+        let mut parts = position.split(',');
+        if let (Some(Ok(x)), Some(Ok(y))) = (
+            parts.next().map(str::parse::<f64>),
+            parts.next().map(str::parse::<f64>),
+        ) {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).cursor = Some((x, y));
+        }
+    }
+
+    async fn ping(&mut self) -> u32 {
+        1
+    }
+}
+
+const LIST_JS: &str = r##"
+var WINGSUIT_BUS = "dev.wingsuit.KWinBridge";
+var WINGSUIT_PATH = "/kwin";
+var WINGSUIT_IFACE = "dev.wingsuit.KWinBridge";
+
+function wingsuitLog(message) {
+    callDBus(WINGSUIT_BUS, WINGSUIT_PATH, WINGSUIT_IFACE, "log", "" + message);
+}
+
+function wingsuitList() {
+    try {
+        var out = [];
+        var list = workspace.windowList ? workspace.windowList() : workspace.clientList();
+        for (var i = 0; i < list.length; i++) {
+            var w = list[i];
+            if (!(w.normalWindow || w.dialog || w.utility)) { continue; }
+            var g = w.frameGeometry;
+            out.push({
+                id: w.internalId.toString(),
+                cls: "" + w.resourceClass,
+                title: "" + w.caption,
+                x: g.x, y: g.y, w: g.width, h: g.height,
+                active: w.active,
+                minimized: w.minimized,
+                normal: w.normalWindow,
+                pid: w.pid
+            });
+        }
+        callDBus(WINGSUIT_BUS, WINGSUIT_PATH, WINGSUIT_IFACE, "windows", JSON.stringify(out));
+    } catch (e) {
+        wingsuitLog("list failed: " + e);
+    }
+}
+"##;
+
+const BRIDGE_TAIL: &str = r##"
+function wingsuitWatch(w) {
+    if (!w || w.__wingsuitWatched) { return; }
+    try {
+        w.__wingsuitWatched = true;
+        if (w.frameGeometryChanged) { w.frameGeometryChanged.connect(wingsuitList); }
+    } catch (e) {
+        wingsuitLog("watch failed: " + e);
+    }
+}
+
+try {
+    wingsuitList();
+    workspace.windowActivated.connect(wingsuitList);
+    workspace.windowAdded.connect(function(w) { wingsuitWatch(w); wingsuitList(); });
+    workspace.windowRemoved.connect(wingsuitList);
+    if (workspace.windowMinimized) { workspace.windowMinimized.connect(wingsuitList); }
+    if (workspace.windowUnminimized) { workspace.windowUnminimized.connect(wingsuitList); }
+    var wingsuitAll = workspace.windowList ? workspace.windowList() : workspace.clientList();
+    for (var j = 0; j < wingsuitAll.length; j++) { wingsuitWatch(wingsuitAll[j]); }
+    wingsuitLog("bridge loaded with " + wingsuitAll.length + " windows");
+} catch (e) {
+    wingsuitLog("setup failed: " + e);
+}
+"##;
+
+/// The full bridge script: the list function plus the signal hooks.
+pub fn bridge_script() -> String {
+    format!(
+        "// wingsuit bridge: reports window state to the wingsuit agent over the session bus.\n{LIST_JS}{BRIDGE_TAIL}"
+    )
+}
+
+/// A one-shot script that reports the window list once.
+fn refresh_script() -> String {
+    format!("{LIST_JS}\nwingsuitList();\n")
+}
+
+/// A one-shot script that reports the cursor position once.
+fn cursor_script() -> String {
+    format!(
+        "{LIST_JS}\ntry {{ var __wsCp = workspace.cursorPos; callDBus(WINGSUIT_BUS, WINGSUIT_PATH, WINGSUIT_IFACE, \"cursor\", __wsCp.x + \",\" + __wsCp.y); }} catch (e) {{ wingsuitLog(\"cursor failed: \" + e); }}\n"
+    )
+}
+
+/// Live connection to KWin's scripting engine.
+pub struct KWinBridge {
+    scripting: ScriptingProxy<'static>,
+    state: Arc<Mutex<KWinState>>,
+    /// Script id KWin assigned to the bridge script (informational).
+    pub script_id: i32,
+    script_dir: PathBuf,
+    oneshots: AtomicU32,
+    _conn: Connection,
+    _iface: InterfaceRef<Bridge>,
+}
+
+/// Connects to KWin and loads the bridge script. Fails with NotKde on other desktops.
+pub async fn connect(cache_dir: &Path) -> Result<KWinBridge, KwinError> {
+    let conn = Connection::session().await?;
+    let scripting: ScriptingProxy<'static> =
+        ScriptingProxy::new(&conn, "org.kde.KWin", "/Scripting")
+            .await
+            .map_err(|e| KwinError::NotKde(e.to_string()))?;
+    let probe: Result<bool, _> = scripting.is_script_loaded(SCRIPT_NAME).await;
+    if probe.is_err() {
+        return Err(KwinError::NotKde(
+            "org.kde.kwin.Scripting did not answer".into(),
+        ));
+    }
+    let state = Arc::new(Mutex::new(KWinState::default()));
+    let conn = zbus::connection::Builder::session()
+        .name(BUS_NAME)
+        .serve_at(
+            "/kwin",
+            Bridge {
+                state: Arc::clone(&state),
+            },
+        )
+        .build()
+        .await?;
+    let iface = conn
+        .object_server()
+        .interface::<_, Bridge>("/kwin")
+        .await
+        .map_err(KwinError::Dbus)?;
+    let script_dir = cache_dir.join("kwin");
+    std::fs::create_dir_all(&script_dir)?;
+
+    if scripting
+        .is_script_loaded(SCRIPT_NAME)
+        .await
+        .unwrap_or(false)
+    {
+        let _ = scripting.unload_script(SCRIPT_NAME).await;
+    }
+    let path = script_dir.join("bridge.js");
+    std::fs::write(&path, bridge_script())?;
+    let id = scripting
+        .load_script(path.to_str().unwrap_or_default(), SCRIPT_NAME)
+        .await?;
+    if id < 0 {
+        return Err(KwinError::NotKde("KWin refused the bridge script".into()));
+    }
+    scripting.start().await?;
+    let bridge = KWinBridge {
+        scripting,
+        state,
+        script_id: id,
+        script_dir,
+        oneshots: AtomicU32::new(0),
+        _conn: conn,
+        _iface: iface,
+    };
+    // The script reports the initial window list as soon as it starts.
+    for _ in 0..50 {
+        if bridge
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .updated
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(bridge)
+}
+
+impl KWinBridge {
+    pub fn state(&self) -> Arc<Mutex<KWinState>> {
+        Arc::clone(&self.state)
+    }
+
+    /// Runs a tiny script once and removes it again.
+    async fn oneshot(&self, body: &str) -> Result<(), KwinError> {
+        let n = self.oneshots.fetch_add(1, Ordering::Relaxed);
+        let name = format!("wingsuit-oneshot-{n}");
+        let path = self.script_dir.join(format!("{name}.js"));
+        std::fs::write(&path, body)?;
+        let id = self
+            .scripting
+            .load_script(path.to_str().unwrap_or_default(), &name)
+            .await?;
+        if id < 0 {
+            return Err(KwinError::NotKde("KWin refused a one-shot script".into()));
+        }
+        self.scripting.start().await?;
+        // KWin loads the file asynchronously; unloading too early means the script never ran.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let _ = self.scripting.unload_script(&name).await;
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// Asks KWin for a fresh window list.
+    pub async fn refresh(&self) -> Result<(), KwinError> {
+        self.oneshot(&refresh_script()).await
+    }
+
+    /// The pointer position in logical screen pixels.
+    pub async fn cursor(&self) -> Result<(f64, f64), KwinError> {
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.cursor = None;
+        }
+        self.oneshot(&cursor_script()).await?;
+        for _ in 0..50 {
+            if let Some(c) = self.state.lock().unwrap_or_else(|e| e.into_inner()).cursor {
+                return Ok(c);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Err(KwinError::NotKde(
+            "KWin did not report the cursor position".into(),
+        ))
+    }
+
+    /// Unloads the bridge script so nothing stays behind in the compositor.
+    pub async fn unload(&self) -> Result<(), KwinError> {
+        let _ = self.scripting.unload_script(SCRIPT_NAME).await;
+        Ok(())
+    }
+}
+
+impl Drop for KWinBridge {
+    fn drop(&mut self) {
+        // Best effort: scripts unload asynchronously; a stale script is harmless and replaced on the next start.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_window_json_from_the_script() {
+        let json = r#"[{"id":"{1234}","cls":"org.kde.dolphin","title":"Home","x":0,"y":30,"w":1200,"h":800,"active":true,"minimized":false,"normal":true,"pid":42}]"#;
+        let windows: Vec<KWinWindow> = serde_json::from_str(json).unwrap();
+        assert_eq!(windows.len(), 1);
+        let state = KWinState {
+            windows,
+            cursor: Some((1.0, 2.0)),
+            updated: None,
+        };
+        assert_eq!(
+            state.active().map(|w| w.cls.as_str()),
+            Some("org.kde.dolphin")
+        );
+        assert!(bridge_script().contains("callDBus"));
+        assert!(bridge_script().contains("windowActivated"));
+        assert!(refresh_script().contains("wingsuitList"));
+    }
+}

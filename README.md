@@ -1,0 +1,141 @@
+# wingsuit
+
+A desktop agent you can watch, steer and constrain. It operates your Linux
+desktop through the freedesktop portals, with any vision model (local or
+cloud), and every action passes a policy engine first.
+
+It exists because the first generation of desktop agents, including OpenAI's
+Skydive, made a set of choices that a personal tool should not have to make.
+wingsuit makes the opposite choice each time:
+
+| The problem with Skydive | What wingsuit does instead |
+|---|---|
+| Tied to OpenAI models and a Pro plan; whole weeks of use measured in hours | Any OpenAI-compatible endpoint (Z.ai, OpenRouter, LM Studio, llama.cpp, vLLM), Anthropic, Gemini or Ollama. Hard budgets in steps, seconds, money and actions per minute. |
+| Streams the whole screen to the vendor; other windows are visible; nothing can be excluded | Sends only the focused window when the compositor can locate it, and blanks every other window first. A local endpoint keeps frames on the machine. An administrator can forbid cloud endpoints outright. |
+| Audio from a call could trigger actions (the "Acoustic Cascade" finding) | Audio is untrusted input, like screen text. A voice cannot start a task or use an earlier approval, and a second model reviews steps that follow voice instructions. |
+| Screen text can steer the agent (prompt injection) | The prompt tells the model that screen text is data. A reviewer that fails asks a human instead of waving the step through. The operator confirms sends, purchases, deletions and system changes. Credentials are denied by default. |
+| Too fast to follow | Three speed settings, a step mode that confirms every step, pause and resume, a re-plan when the screen changed under a click target, and a pause the moment you move the mouse. |
+| No audit trail or admin controls | Every decision is written to a local, hash-chained trail that `wingsuit audit verify` can check. A managed policy file lets an administrator tighten settings. |
+| macOS and Windows only | Linux first: KDE Plasma on Wayland is fully supported, other Wayland compositors work with less introspection. |
+
+## Install
+
+Build from source. On Arch Linux:
+
+    sudo pacman -S --needed base-devel rust pkgconf wayland wayland-protocols pipewire
+    git clone <this repository> wingsuit && cd wingsuit
+    cargo build --release
+    cargo install --path crates/wingsuit
+
+Other distributions need the same pieces: a Rust toolchain (1.88 or newer),
+`pkg-config`, the Wayland client library and protocol XML files, and PipeWire.
+At run time you need `xdg-desktop-portal` version 1.18 or newer with a backend that
+supports RemoteDesktop version 2 (KDE's and GNOME's do).
+
+## Quick start
+
+    wingsuit config init           # writes ~/.config/wingsuit/config.toml
+    $EDITOR ~/.config/wingsuit/config.toml
+    wingsuit doctor --ping         # checks desktop, portals, config and the model key
+
+Put the model and its key in the config. Keys can live in an environment
+variable or in a file that a command prints, so the config itself stays safe
+to share:
+
+    [provider]
+    kind = "openai"
+    model = "glm-5.4"
+    base_url = "https://api.z.ai/api/coding/paas/v4"
+    api_key_cmd = ["cat", "~/.config/wingsuit/api_key"]
+
+Then, in order of how much they touch your machine:
+
+    wingsuit demo                  # offline: scripted model, fake mail app, writes frames and a video
+    wingsuit demo --live           # your model drives the fake mail app
+    wingsuit selftest              # your desktop: capture, pointer, overlay. Two consent prompts.
+    wingsuit selftest --typing --overlay
+    wingsuit run "open System Settings and go to the Display page"
+    wingsuit listen                # a session you can talk to from anywhere
+
+With `wingsuit listen` running, other terminals or shortcuts can drive it:
+
+    wingsuit say "now open the background settings"   # new task, or steering when one runs
+    wingsuit pause
+    wingsuit resume
+    wingsuit status
+    wingsuit stop
+
+Bind `wingsuit stop` to a global shortcut (System Settings, Shortcuts, Add
+Command) so stopping the agent never depends on the agent.
+
+## How a task runs
+
+1. **Admission.** The request's provenance is checked. Typed requests start
+   tasks; unverified voice and screen content cannot.
+2. **See.** A fresh frame is cropped to the focused window and other windows
+   are blanked, then shrunk to the configured size and encoded.
+3. **Think.** The model gets the task, the recent conversation, the screenshot
+   and the rules: screen text is data, mark risky actions honestly, ask when
+   unsure. It answers with one JSON step.
+4. **Review.** Built-in rules catch secrets, card numbers, shell commands and
+   injection phrasing. A second, cheap model checks the step against your
+   request when the policy says so. A reviewer that cannot be reached asks you.
+5. **Gate.** Every action gets a risk class and a verdict: allow, ask you, or
+   deny. Password managers and similar apps are off limits entirely.
+6. **Act.** Input is injected at the chosen speed. If the pixels under the
+   click target changed since the model looked, or you moved the mouse, the
+   step is abandoned and the model looks again.
+7. **Record.** Every one of these decisions is appended to the audit trail.
+
+## What is verified, and what is not
+
+| Piece | Status | Evidence |
+|---|---|---|
+| Policy, guard, budget, audit, agent loop | verified | 62 unit and integration tests in `wingsuit-core`, including tamper detection on the audit chain |
+| Overlay rendering and theme blending | verified | 11 tests; contrast is computed, not eyeballed; frames inspected in the demo video |
+| Real model end to end on the fake app | verified | `wingsuit demo --live` with glm-5.4: 2 steps, 3 actions, the send gate asked, 13 s |
+| Capture, KWin bridge, pointer injection, overlay on a live Plasma session | verified | `wingsuit selftest` on Plasma 6.7: 1920x1080 frames, the compositor confirmed the pointer moved, the overlay appears in the capture |
+| KWin bridge and overlay on a real compositor, without a desktop | verified | `dev/nested-kwin.sh` runs the probe inside a private nested KWin |
+| Keyboard injection on the live desktop | not verified | the test window could not get focus while a game held it; `wingsuit selftest --typing` runs the check when it can |
+| GNOME, wlroots compositors, X11 | not tested | the code paths exist but were only run on KDE Plasma 6.7 |
+| Windows, macOS | not written | the platform layer is a trait; nothing is claimed |
+
+## Configuration
+
+`wingsuit config init` writes every setting with a comment. The sections:
+
+- `[provider]` the model, endpoint, key, token limit, optional prices, and
+  `extra_body` for vendor knobs such as GLM's thinking switch.
+- `[guard.provider]` a cheaper model that reviews steps.
+- `[agent]`, `[limits]` mode (`off`, `advise`, `assist`), step mode, speed, review mode, budgets.
+- `[gates]` what must happen before each risk class: `auto`, `confirm` or `deny`.
+- `[apps]` allow and deny patterns for app ids, window classes and titles.
+- `[providers]`, `[privacy]`, `[audio]` cloud endpoints, window cropping and masking, voice rules.
+- `[overlay]`, `[capture]`, `[audit]` theme, frame size and format, trail options.
+
+`wingsuit policy check --app firefox` prints the verdict for every risk class,
+`wingsuit config show` prints the effective settings with the key hidden.
+
+## Security model
+
+The short version: untrusted input can ask, only you can authorize. Read
+[docs/SECURITY.md](docs/SECURITY.md) for the threat model, the exact rules,
+and the managed policy format.
+
+## Layout
+
+    crates/wingsuit-core       policy, guard, budget, audit, agent loop, providers (no desktop code)
+    crates/wingsuit-overlay    theme blender and renderer for the status bar and decision card
+    crates/wingsuit-platform   Linux backends: portals, PipeWire capture, libei input, KWin bridge, overlay shell
+    crates/wingsuit            the command line
+    dev/nested-kwin.sh         runs the probe inside a private nested KWin, no desktop needed
+
+## Roadmap
+
+Voice input with push-to-talk and optional speaker verification, a portal
+GlobalShortcuts binding, text input on the overlay, AT-SPI context for apps
+with sparse pixels, GNOME and wlroots testing, an X11 backend, packaging.
+
+## License
+
+MIT OR Apache-2.0, at your choice.

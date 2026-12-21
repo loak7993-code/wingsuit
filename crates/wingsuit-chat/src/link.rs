@@ -275,9 +275,22 @@ impl Link {
             return false;
         };
         let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        writer
+        let sent = writer
             .as_mut()
-            .is_some_and(|stream| stream.write_all(format!("{json}\n").as_bytes()).is_ok())
+            .is_some_and(|stream| stream.write_all(format!("{json}\n").as_bytes()).is_ok());
+        if !sent {
+            // Say so in the window instead of dropping the press on the floor.
+            *writer = None;
+            self.edit(|s| {
+                s.connected = false;
+                s.push(
+                    Who::Note,
+                    "That could not be sent: the session is not connected.".into(),
+                    false,
+                );
+            });
+        }
+        sent
     }
 
     /// Sends a task. Empty text is ignored.

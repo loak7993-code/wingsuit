@@ -407,11 +407,11 @@ fn decision_card(card: &ConfirmInfo, p: &Palette) -> El {
     let mut buttons = col().w_full().gap(6.0);
     for choice in &card.options {
         let key = match choice {
-            ConfirmOption::Approve => "approve",
-            ConfirmOption::Deny => "deny",
-            ConfirmOption::ApproveForTask => "approve-for-task",
-            ConfirmOption::Extend => "extend",
-            ConfirmOption::Stop => "stop",
+            ConfirmOption::Approve => "decision-approve",
+            ConfirmOption::Deny => "decision-deny",
+            ConfirmOption::ApproveForTask => "decision-approve-for-task",
+            ConfirmOption::Extend => "decision-extend",
+            ConfirmOption::Stop => "decision-stop",
         };
         let choice = *choice;
         buttons = buttons.child(
@@ -590,11 +590,11 @@ fn bubble_view(s: &Bubble, cx: &mut Cx<Bubble>) -> El {
             let mut buttons = row().key("bubble-choices").w_full().gap(8.0);
             for choice in &card.options {
                 let key = match choice {
-                    ConfirmOption::Approve => "approve",
-                    ConfirmOption::Deny => "deny",
-                    ConfirmOption::ApproveForTask => "approve-for-task",
-                    ConfirmOption::Extend => "extend",
-                    ConfirmOption::Stop => "stop",
+                    ConfirmOption::Approve => "bubble-approve",
+                    ConfirmOption::Deny => "bubble-deny",
+                    ConfirmOption::ApproveForTask => "bubble-approve-for-task",
+                    ConfirmOption::Extend => "bubble-extend",
+                    ConfirmOption::Stop => "bubble-stop",
                 };
                 let choice = *choice;
                 buttons = buttons.child(

@@ -30,6 +30,12 @@ fn pixels<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32, D::E
     Ok(value.round() as i32)
 }
 
+/// KWin reports -1 for windows without a process; 0 means the same to us.
+fn process_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let value = i64::deserialize(deserializer)?;
+    Ok(value.max(0) as u32)
+}
+
 /// A window as KWin sees it. Geometry is in logical screen pixels.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct KWinWindow {
@@ -50,7 +56,7 @@ pub struct KWinWindow {
     pub minimized: bool,
     #[serde(default)]
     pub normal: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "process_id")]
     pub pid: u32,
 }
 
@@ -369,14 +375,16 @@ mod tests {
         let json = r#"[
             {"id":"1","cls":"kate","title":"notes.txt","x":645.5,"y":120,"w":800.25,"h":599.5,"active":true},
             {"id":"2","cls":"org.kde.konsole","title":"shell","x":0,"y":0,"w":640,"h":480},
-            {"id":"3","cls":"broken"}
+            {"id":"3","cls":"broken"},
+            {"id":"4","cls":"plasmashell","title":"Panel","x":0,"y":0,"w":1920,"h":36,"pid":-1}
         ]"#;
         let windows: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
         let parsed: Vec<KWinWindow> = windows
             .into_iter()
             .filter_map(|item| serde_json::from_value::<KWinWindow>(item).ok())
             .collect();
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[2].pid, 0);
         assert_eq!(
             (parsed[0].x, parsed[0].y, parsed[0].w, parsed[0].h),
             (646, 120, 800, 600)

@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use wingsuit_core::agent::{Agent, AgentEvent, AgentSettings, TaskReport, UserEvent};
 use wingsuit_core::audit::Audit;
 use wingsuit_core::guard::Guard;
-use wingsuit_core::ipc::{ConfirmInfo, Speaker, Update};
+use wingsuit_core::ipc::{ConfirmInfo, MessageEnd, Speaker, Update};
 use wingsuit_core::platform::Platform;
 use wingsuit_core::platform::PlatformEvent;
 use wingsuit_core::policy::Policy;
@@ -96,25 +96,25 @@ pub async fn serve(
                 let Some(run) = running.as_mut() else {
                     match cmd {
                         Command::Quit => break,
-                        Command::Status => { let _ = updates.send(status(&platform, None, paused)); }
+                        Command::Status | Command::Watch => { let _ = updates.send(status(&platform, None, paused)); }
                         Command::Run { text, source } => {
-                            let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false });
+                            let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false, end: None });
                             let (handle, events, says) = start(std::mem::take(&mut history), text, source.into());
                             running = Some(Running { handle, events, says: Some(says), started: Instant::now() });
                             paused = false;
                         }
-                        Command::Steer { .. } => { let _ = updates.send(Update::Log { message: "nothing is running; your next message starts a task".into() }); }
-                        Command::Stop => { let _ = updates.send(Update::Log { message: "nothing is running".into() }); }
-                        Command::Confirm { .. } => { let _ = updates.send(Update::Log { message: "nothing is waiting for an answer".into() }); }
+                        Command::Steer { .. } => { let _ = updates.send(Update::Log { message: "nothing is running; your next message starts a task".into(), detail: false }); }
+                        Command::Stop => { let _ = updates.send(Update::Log { message: "nothing is running".into(), detail: false }); }
+                        Command::Confirm { .. } => { let _ = updates.send(Update::Log { message: "nothing is waiting for an answer".into(), detail: false }); }
                         Command::Pause | Command::Resume => {}
                     }
                     continue;
                 };
                 match cmd {
                     Command::Quit => break,
-                    Command::Status => { let _ = updates.send(status(&platform, running.as_ref(), paused)); }
+                    Command::Status | Command::Watch => { let _ = updates.send(status(&platform, running.as_ref(), paused)); }
                     Command::Run { text, source } | Command::Steer { text, source } => {
-                        let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false });
+                        let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false, end: None });
                         let _ = run.events.send(UserEvent::Steer { text, source: source.into() }).await;
                     }
                     Command::Stop => { let _ = run.events.send(UserEvent::Stop).await; }
@@ -129,7 +129,7 @@ pub async fn serve(
                             view.headline = format!("{}: continuing", choice.label());
                             let _ = platform.show(&view).await;
                         } else {
-                            let _ = updates.send(Update::Log { message: "nothing is waiting for an answer".into() });
+                            let _ = updates.send(Update::Log { message: "nothing is waiting for an answer".into(), detail: false });
                         }
                     }
                 }
@@ -151,7 +151,7 @@ pub async fn serve(
                             paused = !paused;
                             let _ = run.events.send(ev).await;
                         }
-                        PlatformEvent::OverlayFailed(e) => { let _ = updates.send(Update::Log { message: format!("overlay problem: {e}") }); }
+                        PlatformEvent::OverlayFailed(e) => { let _ = updates.send(Update::Log { message: format!("overlay problem: {e}"), detail: false }); }
                     }
                 }
                 let _ = updates.send(status(&platform, running.as_ref(), paused));
@@ -169,12 +169,12 @@ pub async fn serve(
                 let report = match done.handle.await {
                     Ok(report) => report,
                     Err(e) => {
-                        let _ = updates.send(Update::Log { message: format!("task crashed: {e}") });
+                        let _ = updates.send(Update::Log { message: format!("task crashed: {e}"), detail: false });
                         TaskReport::default()
                     }
                 };
                 let outcome = report.stop.as_ref().map(|s| s.describe()).unwrap_or_else(|| "no result".into());
-                let _ = updates.send(Update::Log { message: report.summary() });
+                let _ = updates.send(Update::Log { message: report.summary(), detail: true });
                 let _ = updates.send(Update::Done {
                     outcome,
                     steps: report.steps,
@@ -203,14 +203,17 @@ async fn next_say(running: Option<&mut Running>) -> Option<AgentEvent> {
 }
 
 fn transcript_line(said: AgentEvent) -> Update {
-    let (text, final_line) = match said {
-        AgentEvent::Say(text) => (text, false),
-        AgentEvent::Ask(text) | AgentEvent::Done(text) | AgentEvent::Failed(text) => (text, true),
+    let (text, end) = match said {
+        AgentEvent::Say(text) => (text, None),
+        AgentEvent::Done(text) => (text, Some(MessageEnd::Done)),
+        AgentEvent::Ask(text) => (text, Some(MessageEnd::Asked)),
+        AgentEvent::Failed(text) => (text, Some(MessageEnd::Failed)),
     };
     Update::Message {
         speaker: Speaker::Agent,
         text,
-        final_line,
+        final_line: end.is_some(),
+        end,
     }
 }
 
@@ -227,8 +230,16 @@ fn status(platform: &Arc<dyn Platform>, running: Option<&Running>, paused: bool)
         } else {
             String::new()
         },
-        step: view.meter.step,
-        max_steps: view.meter.max_steps,
+        step: if running.is_some() {
+            view.meter.step
+        } else {
+            0
+        },
+        max_steps: if running.is_some() {
+            view.meter.max_steps
+        } else {
+            0
+        },
         elapsed_seconds: running.map(|r| r.started.elapsed().as_secs()).unwrap_or(0),
         paused,
         confirm: view.confirm.as_ref().map(ConfirmInfo::from),
@@ -322,7 +333,7 @@ mod tests {
         let seen = until(&mut updates, |u| matches!(u, Update::Log { .. })).await;
         assert!(matches!(
             seen.last(),
-            Some(Update::Log { message }) if message.contains("nothing is waiting")
+            Some(Update::Log { message, .. }) if message.contains("nothing is waiting")
         ));
 
         cmd_tx.send(Command::Quit).await.unwrap();

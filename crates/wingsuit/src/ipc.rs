@@ -54,15 +54,19 @@ async fn handle(
                         continue;
                     }
                 };
-                let status_only = matches!(command, Command::Status);
+                let watch = matches!(command, Command::Watch);
+                let status_only = watch || matches!(command, Command::Status);
                 commands.send(command).await.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "session is gone"))?;
                 if status_only {
-                    // The session answers a status query with one update.
+                    // The session answers a status query with one update. A
+                    // one-shot client is done; a watcher stays for the rest.
                     match tokio::time::timeout(Duration::from_secs(2), updates.recv()).await {
                         Ok(Ok(update)) => write.write_all(format!("{}\n", serde_json::to_string(&update).unwrap_or_default()).as_bytes()).await?,
                         _ => write.write_all(b"{\"event\":\"log\",\"message\":\"no status available\"}\n").await?,
                     }
-                    return Ok(());
+                    if !watch {
+                        return Ok(());
+                    }
                 }
             }
             update = updates.recv() => {
@@ -178,5 +182,108 @@ pub async fn stdin_commands(commands: mpsc::Sender<Command>) {
         {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wingsuit_core::ipc::Speaker;
+
+    /// A stand-in session: answers status queries, echoes a task, reports it done.
+    async fn fake_session(
+        mut commands: mpsc::Receiver<Command>,
+        updates: broadcast::Sender<Update>,
+    ) {
+        while let Some(command) = commands.recv().await {
+            match command {
+                Command::Status | Command::Watch => {
+                    let _ = updates.send(Update::Status {
+                        state: "idle".into(),
+                        headline: String::new(),
+                        step: 0,
+                        max_steps: 0,
+                        elapsed_seconds: 0,
+                        paused: false,
+                        confirm: None,
+                    });
+                }
+                Command::Run { text, .. } => {
+                    let _ = updates.send(Update::Message {
+                        speaker: Speaker::User,
+                        text,
+                        final_line: false,
+                        end: None,
+                    });
+                    let _ = updates.send(Update::Done {
+                        outcome: "done".into(),
+                        steps: 1,
+                        actions_executed: 1,
+                        actions_skipped: 0,
+                        confirmations_asked: 0,
+                        duration_seconds: 0.5,
+                    });
+                }
+                Command::Quit => break,
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_watcher_stays_connected_after_its_status_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctl.sock");
+        let (commands, rx) = mpsc::channel(16);
+        let (updates, _) = broadcast::channel(64);
+        let server_path = path.clone();
+        let (server_commands, server_updates) = (commands.clone(), updates.subscribe());
+        let server =
+            tokio::spawn(async move { serve(&server_path, server_commands, server_updates).await });
+        let session = tokio::spawn(fake_session(rx, updates));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stream = UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write.write_all(b"{\"cmd\":\"watch\"}\n").await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(first.contains("\"event\":\"status\""), "{first}");
+
+        // Same connection: a task, then its messages arrive without reconnecting.
+        write
+            .write_all(b"{\"cmd\":\"run\",\"text\":\"open it\"}\n")
+            .await
+            .unwrap();
+        let mut seen = String::new();
+        for _ in 0..2 {
+            let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            seen.push_str(&line);
+        }
+        assert!(seen.contains("\"speaker\":\"user\""), "{seen}");
+        assert!(seen.contains("\"event\":\"done\""), "{seen}");
+
+        // A one-shot status request still ends with the server hanging up.
+        let one = UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = one.into_split();
+        write.write_all(b"{\"cmd\":\"status\"}\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        assert!(lines.next_line().await.unwrap().is_some());
+        assert_eq!(lines.next_line().await.unwrap(), None);
+
+        commands.send(Command::Quit).await.unwrap();
+        server.abort();
+        session.await.unwrap();
     }
 }

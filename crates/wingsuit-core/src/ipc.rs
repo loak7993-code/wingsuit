@@ -31,6 +31,9 @@ pub enum Command {
         choice: ConfirmOption,
     },
     Status,
+    /// Ask for the current status and keep the connection open for every
+    /// update after it, which is what the chat window does.
+    Watch,
     Quit,
 }
 
@@ -107,6 +110,9 @@ pub enum Update {
         text: String,
         /// Set when the task ended with this message.
         final_line: bool,
+        /// How the task ended with it, when it did.
+        #[serde(default)]
+        end: Option<MessageEnd>,
     },
     Done {
         outcome: String,
@@ -118,7 +124,19 @@ pub enum Update {
     },
     Log {
         message: String,
+        /// Statistics for terminals. Windows leave these out.
+        #[serde(default)]
+        detail: bool,
     },
+}
+
+/// Why the agent's line is the last one of a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageEnd {
+    Done,
+    Asked,
+    Failed,
 }
 
 impl Update {
@@ -160,7 +178,7 @@ impl Update {
                     "done: {outcome}  ({steps} steps, {actions_executed} actions, {confirmations_asked} confirmations, {duration_seconds:.1} s)"
                 )
             }
-            Update::Log { message } => message.clone(),
+            Update::Log { message, .. } => message.clone(),
         }
     }
 }
@@ -173,6 +191,7 @@ mod tests {
     fn commands_round_trip() {
         for (json, command) in [
             (r#"{"cmd":"stop"}"#, Command::Stop),
+            (r#"{"cmd":"watch"}"#, Command::Watch),
             (
                 r#"{"cmd":"confirm","choice":"approve_for_task"}"#,
                 Command::Confirm {

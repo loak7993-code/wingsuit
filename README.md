@@ -72,6 +72,9 @@ Command) so stopping the agent never depends on the agent.
 
 `wingsuit chat` is the place to talk: your lines on the right, the agent's on the
 left, Approve and Deny when a decision is waiting, Pause and Stop in the header.
+It shows the conversation and nothing else; a reply the agent gave in one step
+appears once. Steps, tokens and timings go to `wingsuit console`,
+`wingsuit status` and the audit trail.
 The session runs in the background and outlives the window; if it is missing the
 window starts it, and if it dies the window brings it back.
 

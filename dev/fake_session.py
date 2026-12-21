@@ -75,8 +75,8 @@ def serve(conn):
             elif kind in ("run", "steer"):
                 run_sequence(conn, cmd["text"])
             elif kind == "confirm":
-                emit(conn, {"event": "message", "speaker": "agent", "text": "Sent it.", "final_line": True})
-                emit(conn, {"event": "log", "message": "2 steps, 3 actions, 1 confirmation"})
+                emit(conn, {"event": "message", "speaker": "agent", "text": "Sent it.", "final_line": True, "end": "done"})
+                emit(conn, {"event": "log", "message": "frames 2, tokens 1 in / 1 out", "detail": True})
                 emit(conn, {"event": "done", "outcome": "done: sent the email", "steps": 2, "actions_executed": 3,
                             "actions_skipped": 0, "confirmations_asked": 1, "duration_seconds": 4.2})
                 idle(conn)

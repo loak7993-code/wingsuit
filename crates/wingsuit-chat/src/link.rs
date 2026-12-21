@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::Waker;
-use wingsuit_core::ipc::{Command, ConfirmInfo, Speaker, Update, Voice};
+use wingsuit_core::ipc::{Command, ConfirmInfo, MessageEnd, Speaker, Update, Voice};
 use wingsuit_core::ui::ConfirmOption;
 
 /// Lines kept in the transcript.
@@ -44,6 +44,10 @@ pub struct Shared {
     pub paused: bool,
     pub confirm: Option<ConfirmInfo>,
     pub connected: bool,
+    /// The agent spoke during the current turn.
+    pub turn_said: bool,
+    /// The closing line of a task, shown once its step count is known.
+    pub closing: Option<Line>,
 }
 
 impl Shared {
@@ -114,41 +118,64 @@ impl Shared {
                 self.confirm = confirm;
             }
             Update::Message {
-                speaker,
+                speaker: Speaker::User,
                 text,
-                final_line,
+                ..
             } => {
-                let who = match speaker {
-                    Speaker::User => Who::You,
-                    Speaker::Agent => Who::Agent,
-                };
-                self.push(who, text, final_line);
+                self.show_closing();
+                self.turn_said = false;
+                self.push(Who::You, text, false);
             }
-            Update::Done {
-                outcome,
-                steps,
-                actions_executed,
-                actions_skipped,
-                confirmations_asked,
-                duration_seconds,
-            } => {
+            Update::Message {
+                speaker: Speaker::Agent,
+                text,
+                end,
+                ..
+            } => match end {
+                // Held until the task's step count is known.
+                Some(MessageEnd::Done) => {
+                    self.show_closing();
+                    self.closing = Some(Line {
+                        who: Who::Agent,
+                        text,
+                        final_line: true,
+                    });
+                }
+                end => {
+                    self.show_closing();
+                    self.push(Who::Agent, text, end.is_some());
+                    self.turn_said |= end.is_none();
+                }
+            },
+            Update::Done { steps, .. } => {
+                // A reply that already said it in one step needs no closing line.
+                if steps > 1 || !self.turn_said {
+                    self.show_closing();
+                } else {
+                    self.closing = None;
+                }
                 self.state = "idle".into();
                 self.headline.clear();
                 self.confirm = None;
                 self.paused = false;
-                self.push(
-                    Who::Note,
-                    format!(
-                        "{outcome}. {steps} steps, {actions_executed} actions ({actions_skipped} skipped), {confirmations_asked} confirmations, {duration_seconds:.1} s"
-                    ),
-                    true,
-                );
             }
-            Update::Log { message } => {
-                if !message.trim().is_empty() {
+            Update::Log { message, detail } => {
+                if !detail && !message.trim().is_empty() {
+                    self.show_closing();
                     self.push(Who::Note, message, false);
                 }
             }
+        }
+    }
+
+    fn show_closing(&mut self) {
+        if let Some(line) = self.closing.take() {
+            let Line {
+                who,
+                text,
+                final_line,
+            } = line;
+            self.push(who, text, final_line);
         }
     }
 
@@ -319,7 +346,8 @@ impl Link {
         };
         *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
         self.edit(|s| s.connected = true);
-        self.send(&Command::Status);
+        // Watch, not Status: a status request is answered and then the session hangs up.
+        self.send(&Command::Watch);
         self.wake();
         for line in BufReader::new(stream).lines() {
             let Ok(line) = line else { break };
@@ -378,41 +406,116 @@ impl Link {
 mod tests {
     use super::*;
 
+    fn lines(shared: &Shared) -> Vec<(&'static str, &str)> {
+        shared
+            .transcript
+            .iter()
+            .map(|l| {
+                (
+                    match l.who {
+                        Who::You => "you",
+                        Who::Agent => "agent",
+                        Who::Note => "note",
+                    },
+                    l.text.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    fn feed(shared: &mut Shared, raw: &[&str]) {
+        for raw in raw {
+            shared.apply(serde_json::from_str(raw).unwrap());
+        }
+    }
+
     #[test]
-    fn updates_fold_into_the_picture() {
+    fn a_one_step_reply_shows_only_the_conversation() {
         let mut shared = Shared {
             connected: true,
             ..Shared::default()
         };
-        assert_eq!(shared.status(), "Ready");
-        assert!(!shared.busy());
-        let you: Update = serde_json::from_str(
-            r#"{"event":"message","speaker":"user","text":"open settings","final_line":false}"#,
-        )
-        .unwrap();
-        let acting: Update = serde_json::from_str(r#"{"event":"status","state":"Acting","headline":"click","step":3,"max_steps":40,"elapsed_seconds":12,"paused":false,"confirm":null}"#).unwrap();
-        let said: Update = serde_json::from_str(r#"{"event":"message","speaker":"agent","text":"Opening System Settings.","final_line":false}"#).unwrap();
-        for update in [you, acting, said] {
-            shared.apply(update);
-        }
-        assert!(shared.busy());
-        assert_eq!(shared.status(), "Acting  step 3/40, 12s");
-        assert_eq!(
-            shared.last_agent_line().as_deref(),
-            Some("Opening System Settings.")
+        feed(
+            &mut shared,
+            &[
+                r#"{"event":"message","speaker":"user","text":"hiiiii","final_line":false}"#,
+                r#"{"event":"message","speaker":"agent","text":"Hi! What would you like me to help with?","final_line":false}"#,
+                r#"{"event":"message","speaker":"agent","text":"Greeted the operator; no task given yet.","final_line":true,"end":"done"}"#,
+                r#"{"event":"log","message":"frames 1, tokens 1591 in / 88 out, cost unknown","detail":true}"#,
+                r#"{"event":"done","outcome":"done: greeted","steps":1,"actions_executed":0,"actions_skipped":0,"confirmations_asked":0,"duration_seconds":4.8}"#,
+            ],
         );
-        assert_eq!(shared.transcript.len(), 2);
-        shared.apply(Update::Done {
-            outcome: "done: opened".into(),
-            steps: 3,
-            actions_executed: 4,
-            actions_skipped: 0,
-            confirmations_asked: 1,
-            duration_seconds: 12.34,
-        });
+        assert_eq!(
+            lines(&shared),
+            [
+                ("you", "hiiiii"),
+                ("agent", "Hi! What would you like me to help with?")
+            ]
+        );
         assert!(!shared.busy());
-        assert_eq!(shared.transcript.last().map(|l| l.who), Some(Who::Note));
-        assert!(shared.transcript.last().is_some_and(|l| l.final_line));
+        assert_eq!(shared.status(), "Ready");
+    }
+
+    #[test]
+    fn a_real_task_keeps_its_closing_line() {
+        let mut shared = Shared {
+            connected: true,
+            ..Shared::default()
+        };
+        feed(
+            &mut shared,
+            &[
+                r#"{"event":"message","speaker":"user","text":"open the display settings","final_line":false}"#,
+                r#"{"event":"status","state":"Acting","headline":"click","step":1,"max_steps":40,"elapsed_seconds":1,"paused":false}"#,
+                r#"{"event":"message","speaker":"agent","text":"Opening System Settings.","final_line":false}"#,
+                r#"{"event":"message","speaker":"agent","text":"The Display page is open.","final_line":true,"end":"done"}"#,
+                r#"{"event":"done","outcome":"done: opened","steps":3,"actions_executed":4,"actions_skipped":0,"confirmations_asked":0,"duration_seconds":9.5}"#,
+            ],
+        );
+        assert_eq!(
+            lines(&shared),
+            [
+                ("you", "open the display settings"),
+                ("agent", "Opening System Settings."),
+                ("agent", "The Display page is open."),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reply_with_no_words_of_its_own_and_a_task_that_failed_still_show_something() {
+        let mut shared = Shared {
+            connected: true,
+            ..Shared::default()
+        };
+        feed(
+            &mut shared,
+            &[
+                r#"{"event":"message","speaker":"user","text":"check the time","final_line":false}"#,
+                r#"{"event":"message","speaker":"agent","text":"It is 21:30.","final_line":true,"end":"done"}"#,
+                r#"{"event":"done","outcome":"done","steps":1,"actions_executed":0,"actions_skipped":0,"confirmations_asked":0,"duration_seconds":3.0}"#,
+            ],
+        );
+        assert_eq!(lines(&shared).last(), Some(&("agent", "It is 21:30.")));
+        feed(
+            &mut shared,
+            &[
+                r#"{"event":"message","speaker":"user","text":"delete everything","final_line":false}"#,
+                r#"{"event":"message","speaker":"agent","text":"denied by policy: deleting is off limits","final_line":true,"end":"failed"}"#,
+                r#"{"event":"log","message":"nothing is waiting for an answer","final_line":false}"#,
+                r#"{"event":"done","outcome":"denied","steps":0,"actions_executed":0,"actions_skipped":0,"confirmations_asked":0,"duration_seconds":0.1}"#,
+            ],
+        );
+        assert_eq!(
+            lines(&shared),
+            [
+                ("you", "check the time"),
+                ("agent", "It is 21:30."),
+                ("you", "delete everything"),
+                ("agent", "denied by policy: deleting is off limits"),
+                ("note", "nothing is waiting for an answer"),
+            ]
+        );
     }
 
     #[test]

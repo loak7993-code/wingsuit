@@ -421,7 +421,7 @@ fn sample(link: &Link, decision: bool) {
         ),
         (
             Who::Agent,
-            "Opening System Settings. It took a moment because the window opened on another monitor; I moved it next to this chat so you can watch.",
+            "Opening System Settings. It took a moment because the window opened on another monitor.",
             false,
         ),
         (
@@ -430,13 +430,8 @@ fn sample(link: &Link, decision: bool) {
             true,
         ),
         (
-            Who::Note,
-            "done: opened the Display page. 4 steps, 6 actions (0 skipped), 0 confirmations, 9.8 s",
-            true,
-        ),
-        (
             Who::You,
-            "turn the brightness down to 40% and then check whether the night colour schedule is on",
+            "turn the brightness down to 40% and check whether night colour is on",
             false,
         ),
     ] {

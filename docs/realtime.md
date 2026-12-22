@@ -1,0 +1,166 @@
+# The real-time loop
+
+wingsuit has two agent loops behind one set of gates. `[agent] loop` picks one;
+`stream` is the default and `turn` is the loop wingsuit had before, kept as the
+fallback and as the baseline for the benchmark.
+
+## What the code did before this change
+
+- PipeWire already streamed continuously. The capture thread in
+  `wingsuit-platform/src/pipewire.rs` copies every buffer the compositor sends
+  into a `FrameSlot`, between steps as well as during them. Nothing stopped or
+  restarted the stream.
+- Cropping and masking happened per step, in `Agent::capture` in
+  `wingsuit-core/src/agent.rs`: the loop waited up to 1.5 s for a frame newer
+  than the last one it had seen, blanked the other windows, cropped to the
+  focused window, resized, and encoded. So the raw, unmasked frame was the
+  thing the agent handled, and privacy was a step in the loop rather than a
+  property of the frame.
+- One model call bought one step. A step could carry several actions, and the
+  reviewer already looked at the whole step once, but every action then waited
+  for a fresh frame, and the next step waited for the cloud again.
+- A steer (`wingsuit say`, a message from the chat window, a push-to-talk
+  transcript) was admitted between steps only. One that arrived while the model
+  was thinking was queued and read after the reply.
+
+## The stream loop
+
+### Seeing: the privacy filter and the ring
+
+`privacy::prepare` is the only way a captured frame becomes a `PrivateFrame`:
+it crops to the focused window (or keeps the whole output under
+`privacy.scope = "output"`), blanks every window above or beside it, and
+records what it blanked. `PrivateFrame` has no public constructor, so the
+planner and the grounder can only ever hold a frame that went through it.
+
+A pump task feeds a `FrameRing` from the platform: it waits for each new raw
+frame, transforms it, and pushes it, at most `max_fps` times a second. The
+ring keeps the last few private frames, each with a tile map (mean brightness
+of 16 px cells) for the change detector, and wakes waiters:
+
+- `wait_after(seq, timeout)`: the next frame, already masked and cropped, so
+  the planner never waits for a capture.
+- `settle(after, pacing)`: waits until the screen stops changing after an
+  action, within the speed's settle limits. Two similar frames in a row or a
+  quiet gap of 80 ms count as stable.
+- `change(a, b, region)`: the fraction of tiles that differ, whole frame or
+  inside one region.
+
+When the newest frame is identical to the one the model last saw, the planner
+is told so in words and the earlier screenshot is reused instead of being
+encoded and sent again.
+
+The turn loop keeps its own capture path, built on the same two functions
+(`mask`, then `cut`), so both loops mask by the same code.
+
+### Planning: the plan is the step
+
+The planner answers with the same JSON as before: a thought and a list of
+actions. In stream mode the list is a plan of at most `MAX_PLAN_ACTIONS` (8)
+actions. The system prompt tells the model that the actions run one after
+another without a new screenshot in between, so it lists only actions whose
+targets are on the screenshot it has, and ends the list before anything that
+depends on a screen it has not seen.
+
+The plan is reviewed once, exactly as a step was: the built-in rules always,
+the second model when `[guard]` says so, against the request plus every later
+instruction. A reviewer that fails puts every action of the plan in front of
+the operator. A block sends the planner away to try something else. Step mode
+shows the whole plan on one card.
+
+### Acting: the interruptible executor
+
+The executor runs the reviewed queue one action at a time. Before each action,
+in this order:
+
+1. **Events.** Stop ends the task. An admitted steer, a pause, anything that
+   takes the plan off its rails, flushes the queue (below). A steer that
+   policy refuses (screen content, an unverified voice when audio cannot
+   authorize) is noted and changes nothing.
+2. **Audit.** A trail that cannot be written stops the task before the action.
+3. **Focus.** An off-limits app pauses until focus moves on. A different
+   window, or one that moved or changed size, flushes the queue.
+4. **Pointer.** If the compositor reports the pointer somewhere other than
+   where the executor left it, the task pauses until the operator resumes, and
+   the queue is flushed when they do.
+5. **Grounding.** For a click, double-click, scroll or zoom: the pixels around
+   the target are compared with the planner's frame. Unchanged: the action
+   runs at the planned coordinates. Changed: a template cut from the planner's
+   frame around the target is looked for nearby, by normalized cross-correlation
+   on grayscale, on the CPU. Found within the search window with a clear,
+   unambiguous peak: the action runs at the tracked position and the move is
+   audited. Not found, flat, ambiguous, or outside the window: the anchor is
+   lost and the queue is flushed.
+6. **Policy.** The risk class is the highest of what the action's shape, the
+   model's declaration, the built-in rules and the reviewer imply. The policy
+   engine runs synchronously: allow injects at once, deny skips the action with
+   a note, confirm pauses the queue and shows the existing card. Advise mode
+   skips state-changing actions.
+7. **Budget.** The per-minute limit and the action ceiling apply here; any
+   ceiling reached flushes the queue, and the budget card follows at the plan
+   boundary.
+
+After an injected action the executor waits for the screen to settle. If the
+action changed a large part of the window (a fifth of the tiles or more), the
+rest of the plan was made for a screen that no longer exists, so the queue is
+flushed and the planner looks again.
+
+Drags run in parts. The platform moves, presses, steps and releases, and the
+executor's cancel flag is checked before each part. A cancelled drag returns
+the pointer to where it started and releases there, so most drop targets see
+no drop.
+
+### Flushing
+
+A flush is one audit record (`flush`) with its reason, the action it stopped
+at, how many actions were dropped, and the step number. Reasons: `steer`,
+`stop`,`paused`, `pointer`, `focus`, `lost_anchor`, `screen_changed`,
+`budget`. After a flush the loop returns to the planner with the newest frame
+and a note that says what happened. The new plan is a new step: reviewed
+again, gated again.
+
+A steer that arrives while the planner is thinking cancels that model call.
+The reply is never executed; the next request already carries the steer, and
+the plan it produces is reviewed against it. This is the one case where the
+turn loop behaves differently: there the reply was kept and the steer read
+after it.
+
+### What did not change
+
+Provenance and admission, the risk classes, the gates, the reviewer that fails
+closed, the per-minute and step and time and cost budgets, step mode, pause
+and resume, the hash-chained trail with redaction, and the endpoint rules are
+the same code for both loops. The agent tests run against both.
+
+One budget was added: `limits.max_actions` (default 120), a ceiling on
+injected actions per task. A plan can carry eight actions where a step used to
+carry one or two, so the step count alone bounds a task less tightly than it
+did.
+
+## The protocol
+
+The control socket keeps every command and event. `steer` and `run` while a
+task runs already reached the agent as `UserEvent::Steer`; in stream mode the
+executor reads the channel before every action, so the instruction lands
+within one action instead of after the step.
+
+`Update::Status` has one optional field, `stream`: `{ "phase": "planning" |
+"acting", "queued": <actions left>, "plan": <actions in the plan> }`. It is
+left out when absent, so an older window sees the same bytes as before, and a
+newer one can show how far a plan has got.
+
+## What is measured, and where
+
+`cargo run -p wingsuit-core --example cadence --release` runs one scripted
+scenario through both loops on the fake platform, with zero model latency and
+with 2.5 s per call, and prints ms per action. `wingsuit demo` prints how many
+actions each model call bought. The numbers and their method are in the
+README's Speed section; everything there is the fake platform or the demo,
+not a live desktop.
+
+## Not verified
+
+The stream loop has not run on a live Plasma session: the pump against real
+PipeWire frames, the cursor feed, the split drag over libei and the real click
+cadence are covered by the fake platform, by unit tests and by the nested KWin
+harness only. The README's status table says so per row.

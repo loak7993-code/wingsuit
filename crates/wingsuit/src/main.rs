@@ -647,21 +647,31 @@ fn runtime(cfg: &Config, desktop: &Desktop) -> Result<Runtime> {
     if let Some(u) = &desktop.base_url {
         cfg.provider.base_url = Some(u.clone());
     }
-    if desktop.advise {
+    // Command-line choices change the user's settings first. The managed file
+    // is applied after them and only tightens, so no flag can loosen what an
+    // administrator set. Without --step, the user's own setting stands.
+    if desktop.advise && cfg.agent.mode > wingsuit_core::policy::Mode::Advise {
         cfg.agent.mode = wingsuit_core::policy::Mode::Advise;
     }
     if desktop.step {
         cfg.agent.step_mode = true;
     }
     cfg.agent.speed = desktop.speed.into();
-    let (mut policy, _) = cfg.policy().map_err(anyhow::Error::msg)?;
-    policy.speed = desktop.speed.into();
-    policy.step_mode = desktop.step;
-    policy.mode = cfg.agent.mode;
+    let (policy, _) = cfg.policy().map_err(anyhow::Error::msg)?;
     let provider = cfg.build_provider().map_err(anyhow::Error::msg)?;
     let guard_provider = cfg
         .build_guard_provider(Arc::clone(&provider))
         .map_err(anyhow::Error::msg)?;
+    // The reviewer's endpoint obeys the same cloud rules as the main one.
+    let guard_host = guard_provider
+        .endpoint()
+        .and_then(wingsuit_core::provider::host_of);
+    let guard_is_cloud = guard_provider
+        .endpoint()
+        .is_some_and(|e| !wingsuit_core::provider::is_local_endpoint(e));
+    policy
+        .admit_provider(guard_is_cloud, guard_host.as_deref())
+        .map_err(|why| anyhow::anyhow!("the reviewer's endpoint is not allowed: {why}"))?;
     let audit = if cfg.audit.enabled {
         let rules = cfg.redact_rules().map_err(anyhow::Error::msg)?;
         Audit::open(
@@ -752,6 +762,7 @@ async fn run_task(paths: &Paths, desktop: &Desktop, task: String) -> Result<()> 
     let rt = runtime(&cfg, desktop)?;
     let platform = connect(&rt.config, paths, desktop).await?;
     let (tx, rx) = mpsc::channel::<UserEvent>(32);
+    let wants_guard = rt.policy.guard != wingsuit_core::policy::GuardMode::Off;
     let mut agent = Agent::new(
         platform.clone() as Arc<dyn Platform>,
         rt.provider,
@@ -760,7 +771,7 @@ async fn run_task(paths: &Paths, desktop: &Desktop, task: String) -> Result<()> 
         rx,
     )
     .with_settings(rt.settings);
-    if rt.config.agent.guard != wingsuit_core::policy::GuardMode::Off {
+    if wants_guard {
         agent = agent.with_model_guard(Arc::new(ModelGuard::new(rt.guard_provider)));
     }
     let mut handle = tokio::spawn(agent.run(Request::operator(task)));
@@ -821,7 +832,7 @@ async fn listen(paths: &Paths, desktop: &Desktop, stdin: bool) -> Result<()> {
     if stdin {
         tokio::spawn(ipc::stdin_commands(cmd_tx.clone()));
     }
-    let guard = if rt.config.agent.guard == wingsuit_core::policy::GuardMode::Off {
+    let guard = if rt.policy.guard == wingsuit_core::policy::GuardMode::Off {
         None
     } else {
         Some(Arc::new(ModelGuard::new(rt.guard_provider)) as Arc<dyn wingsuit_core::guard::Guard>)

@@ -439,7 +439,17 @@ impl Policy {
         if m.open_mic_allowed == Some(false) {
             audio.open_mic = false;
         }
-        audio.trust_verified_voice &= audio.audio_can_authorize || user.audio.trust_verified_voice;
+        // "Voices can never start tasks" means verified voices too.
+        if m.audio_can_authorize == Some(false) {
+            audio.trust_verified_voice = false;
+        }
+        let mut limits = user.limits.clone();
+        if let Some(cap) = m.max_cost_usd {
+            limits.max_cost_usd = Some(match limits.max_cost_usd {
+                Some(own) => own.min(cap),
+                None => cap,
+            });
+        }
         let guard = if m.guard_min.is_some_and(|g| g > user.guard) {
             m.guard_min.unwrap_or(user.guard)
         } else {
@@ -451,7 +461,7 @@ impl Policy {
             apps,
             providers,
             audio,
-            user.limits.clone(),
+            limits,
             guard,
             user.step_mode || m.step_mode_min.unwrap_or(false),
             user.speed,
@@ -511,6 +521,16 @@ impl Policy {
                 }
             }
         }
+        self.admit_provider(provider_is_cloud, provider_host)
+    }
+
+    /// Whether a model endpoint may receive anything. The reviewer's endpoint
+    /// passes through here too, at startup, not just the main one at admission.
+    pub fn admit_provider(
+        &self,
+        provider_is_cloud: bool,
+        provider_host: Option<&str>,
+    ) -> Result<(), String> {
         if provider_is_cloud {
             if !self.providers.allow_cloud {
                 return Err("Cloud model providers are disabled by policy.".into());
@@ -612,16 +632,27 @@ pub struct ManagedPolicy {
 }
 
 impl ManagedPolicy {
-    /// Where the managed file lives: '$XDG_CONFIG_DIRS/wingsuit/policy.toml'.
+    /// Where the managed file lives: /etc/xdg/wingsuit/policy.toml. The path
+    /// is fixed on purpose: a user who could redirect it through an
+    /// environment variable could dodge it. WINGSUIT_MANAGED_POLICY names an
+    /// extra candidate, for tests and unusual layouts, and counts only when
+    /// root owns the file and nobody else can write it.
     pub fn system_path() -> Option<PathBuf> {
-        if let Ok(p) = std::env::var("WINGSUIT_MANAGED_POLICY") {
-            return Some(PathBuf::from(p));
+        let system = Path::new("/etc/xdg/wingsuit/policy.toml");
+        if system.is_file() {
+            return Some(system.to_path_buf());
         }
-        let dirs = std::env::var("XDG_CONFIG_DIRS").unwrap_or_else(|_| "/etc/xdg".into());
-        dirs.split(':')
-            .filter(|d| !d.is_empty())
-            .map(|d| Path::new(d).join("wingsuit/policy.toml"))
-            .find(|p| p.is_file())
+        let extra = std::env::var_os("WINGSUIT_MANAGED_POLICY").map(PathBuf::from)?;
+        if extra.is_file() && is_administered(&extra) {
+            return Some(extra);
+        }
+        if extra.exists() {
+            tracing::warn!(
+                path = %extra.display(),
+                "ignoring WINGSUIT_MANAGED_POLICY: the file is not owned by root or is writable by others"
+            );
+        }
+        None
     }
 
     pub fn load(path: &Path) -> Result<ManagedPolicy, String> {
@@ -646,6 +677,20 @@ impl ManagedPolicy {
             None => Ok(None),
             Some(p) => Self::load(&p).map(Some),
         }
+    }
+}
+
+/// True when a file was put there by an administrator: owned by root, and not
+/// writable by group or others.
+fn is_administered(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
     }
 }
 
@@ -825,6 +870,63 @@ mod tests {
         assert_eq!(eff.gate_for(Risk::Credentials), Gate::Deny);
         // No managed file: unchanged.
         assert_eq!(Policy::resolve(user, None).unwrap().mode, Mode::Assist);
+    }
+
+    #[test]
+    fn managed_policy_caps_cost_and_silences_verified_voices() {
+        let mut user = policy();
+        user.audio.audio_can_authorize = false;
+        user.audio.trust_verified_voice = true;
+        user.step_mode = true;
+        user.limits.max_cost_usd = Some(3.0);
+        let m = ManagedPolicy {
+            audio_can_authorize: Some(false),
+            max_cost_usd: Some(1.0),
+            step_mode_min: Some(true),
+            ..ManagedPolicy::default()
+        };
+        let eff = Policy::resolve(user, Some(m)).unwrap();
+        assert!(!eff.audio.trust_verified_voice);
+        assert!(
+            !eff.admit(
+                &crate::provenance::Request {
+                    text: "x".into(),
+                    source: Source::Voice { verified: true }
+                },
+                false,
+                None
+            )
+            .is_ok()
+        );
+        assert_eq!(eff.limits.max_cost_usd, Some(1.0));
+        assert!(eff.step_mode);
+
+        // Without a cost set by the user, the administrator's cap applies.
+        let mut user = policy();
+        user.limits.max_cost_usd = None;
+        let m = ManagedPolicy {
+            max_cost_usd: Some(0.5),
+            ..ManagedPolicy::default()
+        };
+        assert_eq!(
+            Policy::resolve(user, Some(m)).unwrap().limits.max_cost_usd,
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn a_file_the_user_cannot_have_written_counts_as_administered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("policy.toml");
+        std::fs::write(&mine, "version = 1").unwrap();
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if std::fs::metadata(&mine).unwrap().uid() != 0 {
+            // Owned by the user running the tests: not an administrator's file.
+            assert!(!is_administered(&mine));
+            std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(!is_administered(&mine));
+        }
+        assert!(!is_administered(&dir.path().join("missing.toml")));
     }
 
     #[test]

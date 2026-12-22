@@ -90,6 +90,9 @@ enum Cmd {
     Resume,
     /// Show what the session is doing.
     Status,
+    /// Print the prompts wingsuit sends, as JSON. Used to train a local model.
+    #[command(hide = true)]
+    Prompts,
     /// A console for the running session: type tasks, watch status.
     Console,
     /// Open the chat window for the session (starts the session when none runs).
@@ -472,6 +475,16 @@ async fn run(cli: Cli) -> Result<()> {
             println!("sent");
             Ok(())
         }
+        Cmd::Prompts => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "router_system": wingsuit_core::prompt::ROUTER_SYSTEM,
+                    "guard_system": wingsuit_core::prompt::GUARD_SYSTEM,
+                })
+            );
+            Ok(())
+        }
         Cmd::Stop => simple(&paths, ipc::Command::Stop).await,
         Cmd::Pause => simple(&paths, ipc::Command::Pause).await,
         Cmd::Resume => simple(&paths, ipc::Command::Resume).await,
@@ -499,6 +512,65 @@ async fn run(cli: Cli) -> Result<()> {
             overlay,
         } => selftest(&paths, type_text, typing, overlay).await,
     }
+}
+
+/// Starts the local model server when the config names a command for it and
+/// nothing listens at the reviewer's endpoint yet.
+async fn ensure_local_model(cfg: &Config, endpoint: Option<&str>) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let (Some(endpoint), Some(command)) = (endpoint, &cfg.local.serve_cmd) else {
+        return Ok(());
+    };
+    if !wingsuit_core::provider::is_local_endpoint(endpoint) {
+        return Ok(());
+    }
+    let Some(address) = local_address(endpoint) else {
+        return Ok(());
+    };
+    let listening =
+        || std::net::TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok();
+    if listening() {
+        return Ok(());
+    }
+    let paths = Paths::discover().map_err(anyhow::Error::msg)?;
+    std::fs::create_dir_all(&paths.cache_dir)?;
+    let log_path = paths.cache_dir.join("local-model.log");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("opening {}", log_path.display()))?;
+    println!("starting the local model: {}...", command.join(" "));
+    let mut cmd = std::process::Command::new(&command[0]);
+    cmd.args(&command[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .process_group(0);
+    cmd.spawn()
+        .with_context(|| format!("starting {}", command[0]))?;
+    let deadline = Instant::now() + Duration::from_secs(cfg.local.startup_seconds.max(1));
+    while Instant::now() < deadline {
+        if listening() {
+            println!("the local model is up");
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    anyhow::bail!(
+        "the local model did not start within {} s. See {}",
+        cfg.local.startup_seconds,
+        log_path.display()
+    )
+}
+
+/// Where a local endpoint can be reached, as a socket address.
+fn local_address(endpoint: &str) -> Option<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let url = url::Url::parse(endpoint).ok()?;
+    let host = url.host_str()?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    (host, port).to_socket_addrs().ok()?.next()
 }
 
 async fn simple(paths: &Paths, command: ipc::Command) -> Result<()> {
@@ -819,6 +891,7 @@ async fn listen(paths: &Paths, desktop: &Desktop, stdin: bool) -> Result<()> {
     let _lock = hold_session_lock(paths)?;
     let (cfg, _) = load_config(paths)?;
     let rt = runtime(&cfg, desktop)?;
+    ensure_local_model(&rt.config, rt.guard_provider.endpoint()).await?;
     let platform = connect(&rt.config, paths, desktop).await?;
     let (cmd_tx, cmd_rx) = mpsc::channel::<ipc::Command>(32);
     let (updates_tx, updates_rx) = broadcast::channel::<ipc::Update>(64);
@@ -832,6 +905,16 @@ async fn listen(paths: &Paths, desktop: &Desktop, stdin: bool) -> Result<()> {
     if stdin {
         tokio::spawn(ipc::stdin_commands(cmd_tx.clone()));
     }
+    // The reviewer doubles as the front desk when it runs on this machine.
+    let reviewer_is_local = rt
+        .guard_provider
+        .endpoint()
+        .is_some_and(wingsuit_core::provider::is_local_endpoint);
+    let router = if cfg.router_enabled(reviewer_is_local) {
+        Some(rt.guard_provider.clone())
+    } else {
+        None
+    };
     let guard = if rt.policy.guard == wingsuit_core::policy::GuardMode::Off {
         None
     } else {
@@ -846,6 +929,7 @@ async fn listen(paths: &Paths, desktop: &Desktop, stdin: bool) -> Result<()> {
         platform: platform.clone() as Arc<dyn Platform>,
         provider: rt.provider,
         guard,
+        router,
         policy: rt.policy,
         audit: rt.audit,
         settings: rt.settings,

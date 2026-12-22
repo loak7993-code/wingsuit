@@ -540,7 +540,7 @@ fn alias(value: &mut serde_json::Map<String, serde_json::Value>) {
     }
 }
 
-fn extract_json(text: &str) -> Result<String, ParseError> {
+pub(crate) fn extract_json(text: &str) -> Result<String, ParseError> {
     let fenced = {
         let mut inside = false;
         let mut buf = String::new();

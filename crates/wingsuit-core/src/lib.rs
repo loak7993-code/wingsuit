@@ -20,4 +20,5 @@ pub mod policy;
 pub mod prompt;
 pub mod provenance;
 pub mod provider;
+pub mod router;
 pub mod ui;

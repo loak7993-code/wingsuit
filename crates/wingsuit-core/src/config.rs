@@ -235,9 +235,45 @@ pub struct Config {
     pub overlay: OverlayPrefs,
     pub capture: CaptureConfig,
     pub audit: AuditConfig,
+    pub router: RouterConfig,
+    pub local: LocalConfig,
+}
+
+/// The front desk that sorts messages into tasks and conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct RouterConfig {
+    /// Off when false. On by default, whenever the reviewer runs on this
+    /// machine, which is the only case where it saves any time.
+    pub enabled: Option<bool>,
+}
+
+/// The local model server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalConfig {
+    /// A command that starts the server when its endpoint is down. The session
+    /// waits for it before it connects to the desktop.
+    pub serve_cmd: Option<Vec<String>>,
+    /// How long to wait for the server to listen.
+    pub startup_seconds: u64,
+}
+
+impl Default for LocalConfig {
+    fn default() -> Self {
+        Self {
+            serve_cmd: None,
+            startup_seconds: 180,
+        }
+    }
 }
 
 impl Config {
+    /// Whether the front desk sorts messages, given where the reviewer runs.
+    pub fn router_enabled(&self, reviewer_is_local: bool) -> bool {
+        reviewer_is_local && self.router.enabled.unwrap_or(true)
+    }
+
     pub fn parse(text: &str) -> Result<Config, String> {
         toml::from_str(text).map_err(|e| format!("config file: {e}"))
     }
@@ -617,6 +653,20 @@ open_mic = false
 audio_can_authorize = false
 # Let a voiceprint-verified speaker start tasks without confirming on screen.
 trust_verified_voice = false
+
+[router]
+# When the reviewer runs on this machine, it also reads each message first: a
+# task goes to the agent, and conversation ("hi", "thanks") is answered on the
+# spot, with no screenshot and no cloud call. Set false to send every message
+# to the agent.
+# enabled = true
+
+[local]
+# A command that starts the local model server when its endpoint is down. The
+# session waits for it before it connects to the desktop. Leave it out to start
+# the server yourself.
+# serve_cmd = ["/home/you/wingsuit/local/serve.sh"]
+# startup_seconds = 180
 
 [overlay]
 # "auto" follows the desktop theme; or "dark" / "light".

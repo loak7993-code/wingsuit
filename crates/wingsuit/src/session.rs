@@ -17,13 +17,15 @@ use wingsuit_core::provenance::Request;
 use wingsuit_core::provider::{ChatMessage, ChatProvider};
 use wingsuit_core::ui::State as OverlayState;
 
-use crate::ipc::Command;
+use crate::ipc::{Command, Voice};
 
 /// Everything a session needs.
 pub struct SessionParts {
     pub platform: Arc<dyn Platform>,
     pub provider: Arc<dyn ChatProvider>,
     pub guard: Option<Arc<dyn Guard>>,
+    /// The front desk: sorts messages into tasks and conversation.
+    pub router: Option<Arc<dyn ChatProvider>>,
     pub policy: Policy,
     pub audit: Audit,
     pub settings: AgentSettings,
@@ -47,6 +49,7 @@ pub async fn serve(
         platform,
         provider,
         guard,
+        router,
         policy,
         audit,
         settings,
@@ -99,6 +102,16 @@ pub async fn serve(
                         Command::Status | Command::Watch => { let _ = updates.send(status(&platform, None, paused).await); }
                         Command::Run { text, source } => {
                             let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false, end: None });
+                            // Conversation never reaches the desktop: no screenshot, no cloud
+                            // call. Only typed messages are sorted.
+                            if source == Voice::Operator
+                                && let Some(front_desk) = &router
+                                && let Some(wingsuit_core::router::Route::Chat(reply)) = wingsuit_core::router::route(front_desk.as_ref(), &text).await
+                            {
+                                let _ = updates.send(Update::Message { speaker: Speaker::Agent, text: reply, final_line: true, end: Some(MessageEnd::Done) });
+                                let _ = updates.send(Update::Done { outcome: "answered".into(), steps: 0, actions_executed: 0, actions_skipped: 0, confirmations_asked: 0, duration_seconds: 0.0 });
+                                continue;
+                            }
                             let (handle, events, says) = start(std::mem::take(&mut history), text, source.into());
                             running = Some(Running { handle, events, says: Some(says), started: Instant::now() });
                             paused = false;
@@ -296,6 +309,7 @@ mod tests {
                 r#"{"thought":"ok","actions":[{"do":"done","summary":"All set"}]}"#,
             ])),
             guard: None,
+            router: None,
             policy: Policy::default(),
             audit: Audit::disabled(),
             settings: AgentSettings::default(),
@@ -342,6 +356,74 @@ mod tests {
             Some(Update::Log { message, .. }) if message.contains("nothing is waiting")
         ));
 
+        cmd_tx.send(Command::Quit).await.unwrap();
+        serve.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn conversation_is_answered_by_the_front_desk_without_a_task() {
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (updates_tx, mut updates) = broadcast::channel::<Update>(256);
+        let platform = Arc::new(FakePlatform::new(320, 200));
+        let parts = SessionParts {
+            platform: platform.clone(),
+            provider: Arc::new(ScriptedProvider::new(["unused"])),
+            guard: None,
+            // The front desk says chat once, then task.
+            router: Some(Arc::new(ScriptedProvider::new([
+                r#"{"kind": "chat", "reply": "Hi! What would you like me to do?"}"#,
+                r#"{"kind": "task"}"#,
+            ]))),
+            policy: Policy::default(),
+            audit: Audit::disabled(),
+            settings: AgentSettings::default(),
+        };
+        let serve = tokio::spawn(serve(parts, cmd_rx, updates_tx.clone()));
+        cmd_tx
+            .send(Command::Run {
+                text: "hiiiii".into(),
+                source: Voice::Operator,
+            })
+            .await
+            .unwrap();
+        let seen = until(&mut updates, |u| matches!(u, Update::Done { .. })).await;
+        assert!(matches!(seen.last(), Some(Update::Done { steps: 0, .. })));
+        let said: Vec<(Speaker, String, Option<MessageEnd>)> = seen
+            .iter()
+            .filter_map(|u| match u {
+                Update::Message {
+                    speaker, text, end, ..
+                } => Some((*speaker, text.clone(), *end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            vec![
+                (Speaker::User, "hiiiii".into(), None),
+                (
+                    Speaker::Agent,
+                    "Hi! What would you like me to do?".into(),
+                    Some(MessageEnd::Done)
+                ),
+            ]
+        );
+        // Nothing was looked at or done on the desktop.
+        assert!(platform.actions().is_empty());
+
+        // A task still starts a task.
+        cmd_tx
+            .send(Command::Run {
+                text: "open the menu".into(),
+                source: Voice::Operator,
+            })
+            .await
+            .unwrap();
+        until(
+            &mut updates,
+            |u| matches!(u, Update::Status { state, .. } if state != "idle"),
+        )
+        .await;
         cmd_tx.send(Command::Quit).await.unwrap();
         serve.await.unwrap().unwrap();
     }

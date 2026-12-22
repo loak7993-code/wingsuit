@@ -609,6 +609,14 @@ impl Agent {
         if let Err(stop) = self.drain(run).await {
             return Flow::Finish(stop);
         }
+        if run.budget.steps() == 0 {
+            // wingsuit's own windows step aside as a task starts. The first
+            // look waits for them to go, or it would see them blanked out.
+            let deadline = Instant::now() + Duration::from_millis(2000);
+            while self.platform.own_windows_visible().await && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
 
         let window = match self.platform.focused_window().await {
             Ok(w) => w,

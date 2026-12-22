@@ -37,6 +37,19 @@ pub async fn serve(
 async fn handle(
     stream: UnixStream,
     commands: mpsc::Sender<Command>,
+    updates: broadcast::Receiver<Update>,
+) -> std::io::Result<()> {
+    tracing::info!("a control client connected");
+    let result = talk(stream, commands, updates).await;
+    if let Err(e) = &result {
+        tracing::info!(error = %e, "control client ended");
+    }
+    result
+}
+
+async fn talk(
+    stream: UnixStream,
+    commands: mpsc::Sender<Command>,
     mut updates: broadcast::Receiver<Update>,
 ) -> std::io::Result<()> {
     let (read, mut write) = stream.into_split();
@@ -70,7 +83,17 @@ async fn handle(
                 }
             }
             update = updates.recv() => {
-                let update = update.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "session closed"))?;
+                // A client that fell behind skips what it missed; it is not cut off.
+                let update = match update {
+                    Ok(update) => update,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::info!(missed, "a control client fell behind and skips missed updates");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "session closed"));
+                    }
+                };
                 write.write_all(format!("{}\n", serde_json::to_string(&update).unwrap_or_default()).as_bytes()).await?;
             }
         }

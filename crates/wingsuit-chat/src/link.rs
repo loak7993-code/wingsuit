@@ -336,24 +336,50 @@ impl Link {
     }
 
     fn read_loop(self: Arc<Self>) {
-        // Bring a missing session up twice, then leave it to the user. A
-        // session takes a few seconds to reach the desktop, so wait for it.
+        // Bring a missing session up twice, then leave it to the user.
         let mut starts_left = 2u32;
         loop {
-            if let Ok(stream) = UnixStream::connect(&self.socket) {
-                self.follow(stream);
+            // A session that is merely busy answers within a moment. Only one
+            // that stays unreachable for a few seconds counts as gone.
+            let mut stream = None;
+            let tried = std::time::Instant::now();
+            while stream.is_none() && tried.elapsed() < Duration::from_secs(3) {
+                stream = UnixStream::connect(&self.socket).ok();
+                if stream.is_none() {
+                    self.edit(|s| s.connected = false);
+                    self.wake();
+                    std::thread::sleep(Duration::from_millis(400));
+                }
             }
-            self.edit(|s| s.connected = false);
-            self.wake();
-            let wait =
-                if starts_left > 0 && self.launcher.as_ref().is_some_and(|path| path.exists()) {
-                    starts_left -= 1;
-                    self.spawn_session();
-                    Duration::from_secs(10)
-                } else {
-                    Duration::from_millis(1500)
-                };
-            std::thread::sleep(wait);
+            if let Some(stream) = stream {
+                eprintln!("wingsuit-chat: connected to the session");
+                let me = Arc::clone(&self);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    me.follow(stream)
+                }));
+                if outcome.is_err() {
+                    eprintln!("wingsuit-chat: the session reader panicked; starting it again");
+                }
+                eprintln!("wingsuit-chat: lost the session");
+                self.edit(|s| s.connected = false);
+                self.wake();
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            if starts_left > 0 && self.launcher.as_ref().is_some_and(|path| path.exists()) {
+                starts_left -= 1;
+                eprintln!("wingsuit-chat: no session answers; starting one");
+                self.spawn_session();
+                // A fresh session takes a few seconds to reach the desktop.
+                let deadline = std::time::Instant::now() + Duration::from_secs(45);
+                while std::time::Instant::now() < deadline
+                    && !UnixStream::connect(&self.socket).is_ok()
+                {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
         }
     }
 

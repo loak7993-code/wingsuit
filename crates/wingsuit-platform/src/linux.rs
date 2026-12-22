@@ -621,6 +621,14 @@ impl Platform for LinuxPlatform {
         })
     }
 
+    async fn own_windows_visible(&self) -> bool {
+        let Some(state) = self.kwin_state() else {
+            return false;
+        };
+        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.windows.iter().any(|w| !w.minimized && kwin::is_ours(w))
+    }
+
     fn answer(&self, choice: ConfirmOption) -> bool {
         let slot = std::mem::take(
             &mut *self

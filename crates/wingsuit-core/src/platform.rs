@@ -72,6 +72,12 @@ pub trait Platform: Send + Sync {
     /// Shows a card and waits for the operator's choice.
     async fn confirm(&self, card: &ConfirmCard) -> Result<ConfirmOption, PlatformError>;
 
+    /// True while one of wingsuit's own windows is on screen. They step aside
+    /// when a task starts; the first look waits for that.
+    async fn own_windows_visible(&self) -> bool {
+        false
+    }
+
     /// Answers a pending [Self::confirm] from somewhere other than the overlay,
     /// such as the chat window. Returns false when no decision is waiting.
     fn answer(&self, _choice: ConfirmOption) -> bool {

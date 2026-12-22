@@ -196,6 +196,12 @@ fn submit(s: &mut Chat, tx: &mut Tx) {
     }
     s.input.clear();
     s.link.ask(&text);
+    // Step aside at once: the agent's first look comes within a few hundred
+    // milliseconds, before any status update could arrive.
+    if std::env::var_os("WINGSUIT_CHAT_STAY").is_none() {
+        s.me.minimize();
+        s.stepped_aside = true;
+    }
     tx.scroll_to_bottom("transcript");
 }
 

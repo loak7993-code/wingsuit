@@ -103,6 +103,9 @@ pub struct GuardProvider {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    /// A command that prints the reviewer's key, for when it is not the main
+    /// provider's key.
+    pub api_key_cmd: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,11 +369,33 @@ impl Config {
             .base_url
             .clone()
             .unwrap_or_else(|| kind.default_base_url().to_string());
-        let env = g
-            .api_key_env
+        // The main provider's key is for the main provider's host. It is used
+        // for the reviewer only when both talk to that same host.
+        let main_url = self
+            .provider
+            .base_url
             .clone()
-            .unwrap_or_else(|| self.provider.api_key_env.clone());
-        let key = resolve_api_key(None, &env, self.provider.api_key_cmd.as_ref())?;
+            .unwrap_or_else(|| self.provider.kind.default_base_url().to_string());
+        let same_host = match (provider::host_of(&base_url), provider::host_of(&main_url)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => false,
+        };
+        let (env, cmd) = match (&g.api_key_env, &g.api_key_cmd) {
+            // Whatever the reviewer configures itself, wherever it points.
+            (env, cmd) if env.is_some() || cmd.is_some() => {
+                (env.clone().unwrap_or_default(), cmd.clone())
+            }
+            _ if same_host => (
+                self.provider.api_key_env.clone(),
+                self.provider.api_key_cmd.clone(),
+            ),
+            _ => {
+                return Err(format!(
+                    "guard.provider talks to {base_url}, which is not the main provider's host, so it needs its own api_key_env or api_key_cmd (the main key stays with the main host)"
+                ));
+            }
+        };
+        let key = resolve_api_key(None, &env, cmd.as_ref())?;
         let mut opts = self.http_options();
         opts.json_mode = false;
         opts.pricing = None;
@@ -619,6 +644,53 @@ redact_secrets = true
 
 #[cfg(test)]
 mod tests {
+    /// build_guard_provider, without needing its result to be Debug.
+    fn guard_for_other_host(cfg: &Config) -> Result<(), String> {
+        let main = cfg.build_provider()?;
+        cfg.build_guard_provider(main).map(|_| ())
+    }
+
+    #[test]
+    fn the_main_key_is_not_sent_to_the_reviewers_other_host() {
+        let main = r#"
+[provider]
+kind = "openai"
+model = "m"
+base_url = "https://main.example.com/v1"
+api_key_cmd = ["echo", "sk-main-for-main-host"]
+"#;
+        let reviewer = |extra: &str| {
+            format!("{main}\n[guard.provider]\nkind = \"openai\"\nmodel = \"g\"\n{extra}")
+        };
+        let other =
+            Config::parse(&reviewer("base_url = \"https://other.example.com/v1\"\n")).unwrap();
+        let err = match guard_for_other_host(&other) {
+            Err(e) => e,
+            Ok(()) => panic!("the main key would have been sent to another host"),
+        };
+        assert!(err.contains("api_key_env"), "{err}");
+
+        let same_host = Config::parse(&reviewer(
+            "base_url = \"https://main.example.com/other/path\"\n",
+        ))
+        .unwrap();
+        assert!(
+            same_host
+                .build_guard_provider(same_host.build_provider().unwrap())
+                .is_ok()
+        );
+
+        // A command of its own works for any host.
+        let own = Config::parse(&reviewer(
+            "base_url = \"https://other.example.com/v1\"\napi_key_cmd = [\"echo\", \"sk-reviewer\"]\n",
+        ))
+        .unwrap();
+        assert!(
+            own.build_guard_provider(own.build_provider().unwrap())
+                .is_ok()
+        );
+    }
+
     use super::*;
 
     #[test]

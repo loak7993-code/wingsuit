@@ -162,46 +162,38 @@ pub trait ChatProvider: Send + Sync {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError>;
 }
 
-/// True when an endpoint stays on this machine.
+/// True when an endpoint stays on this machine. Only a loopback address or a
+/// name under "localhost" counts; anything that does not parse counts as
+/// leaving the machine.
 pub fn is_local_endpoint(endpoint: &str) -> bool {
-    match host_of(endpoint) {
-        None => true,
-        Some(h) => {
-            let h = h
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_ascii_lowercase();
-            h == "localhost"
-                || h.ends_with(".localhost")
-                || h == "::1"
-                || h.starts_with("127.")
-                || h.is_empty()
-        }
-    }
+    let Some(host) = host_of(endpoint) else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Host part of a URL, without scheme, port or path.
+/// Host part of a URL, without scheme, port or path, in the lower case a URL
+/// normalizes it to. Parsed as a URL (with "https" assumed when the scheme is
+/// missing), so a backslash or an "@" in the string cannot make one host look
+/// like another.
 pub fn host_of(endpoint: &str) -> Option<String> {
-    let rest = endpoint
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(endpoint);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let authority = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-    if authority.starts_with('[') {
-        return authority
-            .split(']')
-            .next()
-            .map(|h| h.trim_start_matches('[').to_string());
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    authority
-        .split(':')
-        .next()
-        .filter(|h| !h.is_empty())
-        .map(str::to_string)
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    url::Url::parse(&with_scheme)
+        .ok()?
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']).to_string())
 }
 
 /// Encodes a frame and wraps it as an image part.
@@ -250,8 +242,29 @@ impl Default for HttpOptions {
 }
 
 fn client(timeout: Duration) -> Result<reqwest::Client, String> {
+    // The host was checked against the policy before the first request. A
+    // provider may move us around its own host, but never to another one.
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        let stays = attempt
+            .previous()
+            .last()
+            .and_then(|previous| url::Url::parse(previous.as_str()).ok())
+            .is_some_and(|from| {
+                let to = attempt.url();
+                from.host_str() == to.host_str()
+                    && !(from.scheme() == "https" && to.scheme() == "http")
+            });
+        if stays && attempt.previous().len() < 5 {
+            attempt.follow()
+        } else {
+            attempt.error(std::io::Error::other(
+                "wingsuit refuses a redirect to another host",
+            ))
+        }
+    });
     reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(redirect)
         .user_agent(concat!("wingsuit/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("could not build HTTP client: {e}"))
@@ -875,6 +888,28 @@ impl ChatProvider for FailingProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hosts_are_parsed_and_only_loopback_is_local() {
+        assert_eq!(
+            host_of("https://api.openai.com/v1").as_deref(),
+            Some("api.openai.com")
+        );
+        assert_eq!(host_of("localhost:11434/v1").as_deref(), Some("localhost"));
+        assert_eq!(host_of("http://[::1]:8080/v1").as_deref(), Some("::1"));
+        assert_eq!(host_of(""), None);
+        assert!(is_local_endpoint("http://127.0.0.1:1234/v1"));
+        assert!(is_local_endpoint("http://127.8.8.8:1234/v1"));
+        assert!(is_local_endpoint("http://[::1]:8080/v1"));
+        assert!(is_local_endpoint("localhost:11434"));
+        // A name that starts with "127." is still some other machine.
+        assert!(!is_local_endpoint("https://127.example.com/v1"));
+        // A backslash cannot hide the real host behind a loopback address.
+        assert!(!is_local_endpoint("http://example.com\\@127.0.0.1/v1"));
+        // Not a URL: it does not get to count as local.
+        assert!(!is_local_endpoint("not a url"));
+        assert!(!is_local_endpoint(""));
+    }
+
     use super::*;
 
     #[test]
@@ -918,7 +953,7 @@ mod tests {
         assert_eq!(host_of("http://[::1]:1234/x").as_deref(), Some("::1"));
         assert_eq!(
             host_of("http://user:pw@Host.example:8443/a").as_deref(),
-            Some("Host.example")
+            Some("host.example")
         );
         assert_eq!(host_of("localhost:1234").as_deref(), Some("localhost"));
     }

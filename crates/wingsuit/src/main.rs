@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::{broadcast, mpsc};
 use wingsuit_core::action::Risk;
-use wingsuit_core::agent::{Agent, AgentSettings, TaskReport, UserEvent};
+use wingsuit_core::agent::{Agent, AgentSettings, LoopMode, TaskReport, UserEvent};
 use wingsuit_core::audit::{Audit, verify};
 use wingsuit_core::config::{Config, Paths};
 use wingsuit_core::frame::ViewGeom;
@@ -149,6 +149,24 @@ struct Desktop {
     /// Override the configured endpoint.
     #[arg(long)]
     base_url: Option<String>,
+    /// Which loop runs the task: a plan per model call, or one look per step.
+    #[arg(long, value_enum)]
+    r#loop: Option<LoopArg>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LoopArg {
+    Stream,
+    Turn,
+}
+
+impl From<LoopArg> for LoopMode {
+    fn from(l: LoopArg) -> LoopMode {
+        match l {
+            LoopArg::Stream => LoopMode::Stream,
+            LoopArg::Turn => LoopMode::Turn,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -258,8 +276,9 @@ async fn run(cli: Cli) -> Result<()> {
                 );
                 let (policy, _) = cfg.policy().map_err(anyhow::Error::msg)?;
                 println!(
-                    "  mode: {}, guard: {:?}, speed: {:?}",
+                    "  mode: {}, loop: {:?}, guard: {:?}, speed: {:?}",
                     policy.mode.label(),
+                    cfg.agent.r#loop,
                     policy.guard,
                     policy.speed
                 );
@@ -746,6 +765,9 @@ fn runtime(cfg: &Config, desktop: &Desktop) -> Result<Runtime> {
         cfg.agent.step_mode = true;
     }
     cfg.agent.speed = desktop.speed.into();
+    if let Some(mode) = desktop.r#loop {
+        cfg.agent.r#loop = mode.into();
+    }
     let (policy, _) = cfg.policy().map_err(anyhow::Error::msg)?;
     let provider = cfg.build_provider().map_err(anyhow::Error::msg)?;
     let guard_provider = cfg
@@ -781,6 +803,8 @@ fn runtime(cfg: &Config, desktop: &Desktop) -> Result<Runtime> {
         mask_other_windows: cfg.privacy.mask_other_windows,
         max_tokens: cfg.provider.max_tokens,
         temperature: cfg.provider.temperature,
+        r#loop: cfg.agent.r#loop,
+        ..AgentSettings::default()
     };
     Ok(Runtime {
         provider,
@@ -1000,6 +1024,7 @@ async fn selftest(
         window: false,
         model: None,
         base_url: None,
+        r#loop: None,
     };
     let platform = connect(&cfg, paths, &desktop).await?;
     println!("connected:");

@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use wingsuit_core::agent::{Agent, AgentEvent, AgentSettings, TaskReport, UserEvent};
 use wingsuit_core::audit::Audit;
 use wingsuit_core::guard::Guard;
-use wingsuit_core::ipc::{ConfirmInfo, MessageEnd, Speaker, Update};
+use wingsuit_core::ipc::{ConfirmInfo, MessageEnd, Speaker, StreamInfo, Update};
 use wingsuit_core::platform::Platform;
 use wingsuit_core::platform::PlatformEvent;
 use wingsuit_core::policy::Policy;
@@ -37,6 +37,8 @@ struct Running {
     /// What the agent says out loud, for the chat transcript.
     says: Option<mpsc::Receiver<AgentEvent>>,
     started: Instant,
+    /// Where the stream loop is, when it has said.
+    progress: Option<wingsuit_core::agent::Progress>,
 }
 
 /// Runs the session until Quit or until the command channel closes.
@@ -114,7 +116,13 @@ pub async fn serve(
                                 continue;
                             }
                             let (handle, events, says) = start(std::mem::take(&mut history), text, source.into());
-                            running = Some(Running { handle, events, says: Some(says), started: Instant::now() });
+                            running = Some(Running {
+                                handle,
+                                events,
+                                says: Some(says),
+                                started: Instant::now(),
+                                progress: None,
+                            });
                             paused = false;
                         }
                         Command::Stop => { let _ = updates.send(Update::Log { message: "nothing is running".into(), detail: false }); }
@@ -149,7 +157,8 @@ pub async fn serve(
             }
             said = next_say(running.as_mut()), if running.is_some() => {
                 match said {
-                    Some(line) => { let _ = updates.send(transcript_line(line)); }
+                    Some(AgentEvent::Progress(p)) => { if let Some(run) = running.as_mut() { run.progress = Some(p); } }
+                    Some(line) => { if let Some(update) = transcript_line(line) { let _ = updates.send(update); } }
                     // The agent is gone and its channel closed: stop asking, or the loop would spin.
                     None => { if let Some(run) = running.as_mut() { run.says = None; } }
                 }
@@ -172,7 +181,14 @@ pub async fn serve(
                 // The agent's last words can still be in the queue when the task ends.
                 if let Some(says) = run.says.as_mut() {
                     while let Ok(said) = says.try_recv() {
-                        let _ = updates.send(transcript_line(said));
+                        match said {
+                            AgentEvent::Progress(p) => run.progress = Some(p),
+                            line => {
+                                if let Some(update) = transcript_line(line) {
+                                    let _ = updates.send(update);
+                                }
+                            }
+                        }
                     }
                 }
                 if !run.handle.is_finished() {
@@ -215,19 +231,21 @@ async fn next_say(running: Option<&mut Running>) -> Option<AgentEvent> {
     }
 }
 
-fn transcript_line(said: AgentEvent) -> Update {
+/// The transcript line for something the agent said; progress is not said.
+fn transcript_line(said: AgentEvent) -> Option<Update> {
     let (text, end) = match said {
         AgentEvent::Say(text) => (text, None),
         AgentEvent::Done(text) => (text, Some(MessageEnd::Done)),
         AgentEvent::Ask(text) => (text, Some(MessageEnd::Asked)),
         AgentEvent::Failed(text) => (text, Some(MessageEnd::Failed)),
+        AgentEvent::Progress(_) => return None,
     };
-    Update::Message {
+    Some(Update::Message {
         speaker: Speaker::Agent,
         text,
         final_line: end.is_some(),
         end,
-    }
+    })
 }
 
 async fn status(platform: &Arc<dyn Platform>, running: Option<&Running>, paused: bool) -> Update {
@@ -262,6 +280,7 @@ async fn status(platform: &Arc<dyn Platform>, running: Option<&Running>, paused:
         elapsed_seconds: running.map(|r| r.started.elapsed().as_secs()).unwrap_or(0),
         paused,
         confirm: view.confirm.as_ref().map(ConfirmInfo::from),
+        stream: running.and_then(|r| r.progress).map(StreamInfo::from),
     }
 }
 

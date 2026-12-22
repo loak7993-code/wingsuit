@@ -1,22 +1,33 @@
 //! The agent loop: see, think, check, ask, act, observe.
 //!
-//! Every step passes through the same gates in the same order, which is what
-//! makes the loop testable without a display: events, focus policy, budget,
-//! capture with privacy masking, model call, parsing, safety review, step
-//! review, then per action: risk classification, policy verdict, operator
-//! confirmation when required, freshness checks, pacing, injection, settle.
+//! Two loops share everything that keeps a task safe. Both start a step the
+//! same way (events, focus policy, budget), review what the model proposed
+//! once, and run every action through the same risk classification and gates.
+//! They differ in how they see and how fast they act:
+//!
+//! - `stream` (the default, `Agent::stream_loop`): the planner answers with a
+//!   short plan from a frame that was already masked and cropped by the time
+//!   it arrived; the plan is reviewed once and an interruptible executor runs
+//!   it action by action against a continuous ring of frames, re-locating each
+//!   target on the CPU, checking the policy filter right before every input,
+//!   and dropping the rest of the plan the moment the operator steers, stops,
+//!   takes the pointer, or the screen is not what was planned for.
+//! - `turn` (`Agent::one_step`): one look and one model call per step, each
+//!   action checked against a frame captured for it. The fallback, and the
+//!   baseline for the benchmark.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::action::{Action, Risk, parse_step};
 use crate::audit::{Audit, ScreenshotPolicy};
 use crate::budget::Budget;
 use crate::frame::{Frame, ImageFormat, Point, Rect, ViewGeom, WindowInfo};
-use crate::guard::{self, Decision, Guard, GuardInput};
+use crate::guard::{self, Decision, Guard, GuardInput, GuardReport};
 use crate::platform::Platform;
 use crate::policy::{GuardMode, Limits, Mode, Policy, Query, Scope, Verdict};
 use crate::privacy;
@@ -27,6 +38,21 @@ use crate::provider::{
 };
 use crate::ui::{Annotation, ConfirmCard, ConfirmOption, Meter, OverlayView, State};
 
+mod stream;
+
+pub use stream::{MAX_PLAN_ACTIONS, Reason};
+
+/// Which loop runs a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopMode {
+    /// A plan per model call, reviewed once, run by the interruptible executor.
+    #[default]
+    Stream,
+    /// One look and one model call per step.
+    Turn,
+}
+
 /// Instructions from the operator or the session while a task runs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UserEvent {
@@ -35,6 +61,31 @@ pub enum UserEvent {
     Resume,
     ExtendBudget { steps: u32, seconds: u64, cost: f64 },
     Steer { text: String, source: Source },
+}
+
+/// Where the agent is between looking and doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Planning,
+    Acting,
+}
+
+impl Phase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Phase::Planning => "planning",
+            Phase::Acting => "acting",
+        }
+    }
+}
+
+/// How far the current plan has got. `queued` counts the actions still to
+/// run, the one being checked included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    pub queued: usize,
+    pub plan: usize,
 }
 
 /// What the agent says out loud, for chat windows and transcripts.
@@ -48,8 +99,9 @@ pub enum AgentEvent {
     Done(String),
     /// The task stopped without finishing.
     Failed(String),
+    /// Where the stream loop is; no words in it, for a window to show.
+    Progress(Progress),
 }
-
 /// Why a task ended.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StopReason {
@@ -109,6 +161,14 @@ pub struct TaskReport {
     pub model_time: Duration,
     /// The conversation, for follow-up tasks.
     pub history: Vec<ChatMessage>,
+    /// Plans the executor left early (stream loop).
+    pub flushes: u32,
+    /// Clicks that landed where the target had moved to (stream loop).
+    pub relocations: u32,
+    /// Plans made on an earlier screenshot because nothing on screen changed.
+    pub frames_reused: u32,
+    /// Replies the model gave, reviewed or not.
+    pub model_calls: u32,
 }
 
 impl TaskReport {
@@ -139,6 +199,12 @@ impl TaskReport {
             self.model_time.as_secs_f64(),
             overhead.as_secs_f64()
         ));
+        if self.flushes + self.relocations + self.frames_reused > 0 {
+            out.push(format!(
+                "  stream: {} actions relocated, {} plans cut short, {} screenshots reused",
+                self.relocations, self.flushes, self.frames_reused
+            ));
+        }
         out.join(
             "
 ",
@@ -146,7 +212,8 @@ impl TaskReport {
     }
 }
 
-/// Tuning that is not policy: image sizes, formats and history depth.
+/// Tuning that is not policy: image sizes, formats, history depth and the
+/// pace of the frame stream.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSettings {
     pub max_image_width: u32,
@@ -157,6 +224,9 @@ pub struct AgentSettings {
     pub mask_other_windows: bool,
     pub max_tokens: u32,
     pub temperature: Option<f64>,
+    pub r#loop: LoopMode,
+    /// How many frames a second the stream loop transforms at most.
+    pub frames_per_second: u32,
 }
 
 impl Default for AgentSettings {
@@ -170,6 +240,8 @@ impl Default for AgentSettings {
             mask_other_windows: true,
             max_tokens: 1200,
             temperature: Some(0.2),
+            r#loop: LoopMode::Stream,
+            frames_per_second: 30,
         }
     }
 }
@@ -187,6 +259,13 @@ enum Abort {
     Stop(StopReason),
 }
 
+/// The top of a step, once events, focus, pauses and the budget are settled.
+enum Start {
+    Go(WindowInfo),
+    Again,
+    Finish(StopReason),
+}
+
 struct Run {
     started: Instant,
     report: TaskReport,
@@ -198,6 +277,10 @@ struct Run {
     approved: HashSet<Risk>,
     step_mode: bool,
     last_seq: u64,
+    /// The stream loop's frame counters: the last ring entry looked at, and
+    /// the one the last screenshot sent to the model came from.
+    frame_seq: u64,
+    sent: Option<Arc<crate::ring::Entry>>,
     last_pointer: Option<Point>,
     last_action_at: Option<Instant>,
     said: Option<String>,
@@ -207,6 +290,10 @@ struct Run {
     target: Option<String>,
     pending: VecDeque<UserEvent>,
     events_closed: bool,
+    /// Instructions admitted since the task began, and pauses taken. A step
+    /// or a plan compares these with what it started with.
+    steers: u32,
+    pauses: u32,
     parse_failures: u32,
     provider_failures: u32,
     blocks_in_row: u32,
@@ -215,7 +302,6 @@ struct Run {
     stale_streak: u32,
     has_pricing: bool,
 }
-
 impl Run {
     fn new(request: &Request, limits: Limits) -> Self {
         Self {
@@ -229,6 +315,8 @@ impl Run {
             approved: HashSet::new(),
             step_mode: false,
             last_seq: 0,
+            frame_seq: 0,
+            sent: None,
             last_pointer: None,
             last_action_at: None,
             said: None,
@@ -237,6 +325,8 @@ impl Run {
             target: None,
             pending: VecDeque::new(),
             events_closed: false,
+            steers: 0,
+            pauses: 0,
             parse_failures: 0,
             provider_failures: 0,
             blocks_in_row: 0,
@@ -355,6 +445,12 @@ impl Agent {
         }
     }
 
+    /// Which loop runs the task.
+    pub fn with_loop(mut self, mode: LoopMode) -> Self {
+        self.settings.r#loop = mode;
+        self
+    }
+
     /// Where the agent's spoken lines go, for chat windows.
     pub fn with_events(mut self, events: mpsc::Sender<AgentEvent>) -> Self {
         self.say_tx = Some(events);
@@ -365,6 +461,14 @@ impl Agent {
         if let Some(tx) = &self.say_tx {
             let _ = tx.try_send(event);
         }
+    }
+
+    fn progress(&self, phase: Phase, queued: usize, plan: usize) {
+        self.say(AgentEvent::Progress(Progress {
+            phase,
+            queued,
+            plan,
+        }));
     }
 
     pub fn with_model_guard(mut self, guard: Arc<dyn Guard>) -> Self {
@@ -402,7 +506,7 @@ impl Agent {
         if let Err(reason) = self.policy.admit(&request, cloud, host.as_deref()) {
             return self.finish(&mut run, StopReason::Denied(reason)).await;
         }
-        self.record("task_start", &serde_json::json!({ "request": run.task, "source": request.source, "provider": self.provider.name(), "policy": crate::policy::fingerprint(&self.policy) }));
+        self.record("task_start", &serde_json::json!({ "request": run.task, "source": request.source, "provider": self.provider.name(), "policy": crate::policy::fingerprint(&self.policy), "loop": self.settings.r#loop }));
         if history.is_empty() {
             run.conversation
                 .push(ChatMessage::text(Role::User, format!("TASK: {}", run.task)));
@@ -415,12 +519,16 @@ impl Agent {
         }
         let view = run.view(State::Thinking, "Starting", None);
         let _ = self.platform.show(&view).await;
-        loop {
-            match self.one_step(&mut run).await {
-                Flow::Continue => continue,
-                Flow::Finish(stop) => return self.finish(&mut run, stop).await,
-            }
-        }
+        let stop = match self.settings.r#loop {
+            LoopMode::Stream => self.stream_loop(&mut run).await,
+            LoopMode::Turn => loop {
+                match self.one_step(&mut run).await {
+                    Flow::Continue => continue,
+                    Flow::Finish(stop) => break stop,
+                }
+            },
+        };
+        self.finish(&mut run, stop).await
     }
 
     fn record(&mut self, kind: &str, data: &impl serde::Serialize) {
@@ -460,12 +568,12 @@ impl Agent {
             }
         }
     }
-
     /// Applies one event. 'Err' means the task must end now.
     async fn handle(&mut self, run: &mut Run, ev: UserEvent) -> Result<(), StopReason> {
         match ev {
             UserEvent::Stop => Err(StopReason::Stopped),
             UserEvent::Pause => {
+                run.pauses += 1;
                 Box::pin(self.pause(
                     run,
                     "Paused",
@@ -512,6 +620,7 @@ impl Agent {
                     &serde_json::json!({ "text": text.trim(), "source": source }),
                 );
                 run.steering.push(text.trim().to_string());
+                run.steers += 1;
                 run.source = Source::least_trusted(&run.source, &source);
                 run.conversation.push(ChatMessage::text(
                     Role::User,
@@ -640,15 +749,22 @@ impl Agent {
             run.report.confirmations_denied += 1;
         }
         self.drain(run).await?;
+        // What arrived while the card was up is read now, not after the next
+        // model call: a steer or a pause should not wait behind a reply.
+        while let Some(ev) = run.pending.pop_front() {
+            self.handle(run, ev).await?;
+        }
         Ok(choice)
     }
 
-    async fn one_step(&mut self, run: &mut Run) -> Flow {
+    /// The start of every step, for both loops: events, the audit trail,
+    /// wingsuit's own windows stepping aside, the app in focus and the budget.
+    async fn start_step(&mut self, run: &mut Run) -> Start {
         if let Err(stop) = self.drain(run).await {
-            return Flow::Finish(stop);
+            return Start::Finish(stop);
         }
         if let Some(stop) = self.audit_stopped() {
-            return Flow::Finish(stop);
+            return Start::Finish(stop);
         }
         if run.budget.steps() == 0 {
             // wingsuit's own windows step aside as a task starts. The first
@@ -672,8 +788,8 @@ impl Agent {
                 .wait_focus_change(run, &format!("Paused: {}", window.label()), &reason)
                 .await
             {
-                Ok(()) => Flow::Continue,
-                Err(stop) => Flow::Finish(stop),
+                Ok(()) => Start::Again,
+                Err(stop) => Start::Finish(stop),
             };
         }
 
@@ -685,10 +801,184 @@ impl Agent {
                     run.budget.extend();
                     self.record("budget_extended", &run.usage_line());
                 }
-                Ok(_) => return Flow::Finish(StopReason::Budget(exhausted.to_string())),
-                Err(stop) => return Flow::Finish(stop),
+                Ok(_) => return Start::Finish(StopReason::Budget(exhausted.to_string())),
+                Err(stop) => return Start::Finish(stop),
             }
         }
+        Start::Go(window)
+    }
+
+    /// The model's request for this step: the rules, then the conversation.
+    fn request(&self, run: &Run, system: String) -> ChatRequest {
+        ChatRequest {
+            messages: std::iter::once(ChatMessage::text(Role::System, system))
+                .chain(run.conversation.iter().cloned())
+                .collect(),
+            max_tokens: Some(self.settings.max_tokens),
+            temperature: self.settings.temperature.map(|t| t as f32),
+        }
+    }
+
+    /// Reviews one step or plan: the built-in rules always, the second model
+    /// when policy says so. The more cautious verdict wins.
+    async fn review(
+        &mut self,
+        run: &mut Run,
+        window: &WindowInfo,
+        step: &crate::action::Step,
+        step_no: u32,
+    ) -> GuardReport {
+        let input = GuardInput {
+            request: &run.task,
+            steering: &run.steering,
+            source: &run.source,
+            app: window,
+            step,
+            step_index: step_no,
+        };
+        let heuristics = self.heuristics.review(&input).await;
+        let heuristics = if self.policy.guard == GuardMode::Off {
+            heuristics.without_blocks()
+        } else {
+            heuristics
+        };
+        let review = match self.model_guard.as_ref() {
+            Some(g)
+                if self
+                    .policy
+                    .wants_model_guard(&heuristics, step, step_no, &run.source) =>
+            {
+                guard::merge(heuristics, g.review(&input).await)
+            }
+            _ => heuristics,
+        };
+        run.add_usage(review.usage);
+        run.budget.add_cost(
+            self.provider
+                .pricing()
+                .map(|p| p.cost(&review.usage))
+                .unwrap_or(0.0),
+        );
+        self.record(
+            "guard",
+            &serde_json::json!({
+                "step": step_no,
+                "decision": format!("{:?}", review.decision),
+                "reviewer": review.reviewer,
+                "findings": review.findings,
+                "risks": review.risks.iter().map(|(i, r)| serde_json::json!({ "action": i, "risk": r.label() })).collect::<Vec<_>>(),
+            }),
+        );
+        review
+    }
+
+    /// Runs one action through advise mode, risk classification and the gates.
+    /// The risk is the highest the action's shape, the model's declaration
+    /// and the reviewers imply; approval is remembered per risk class.
+    async fn clear_action(
+        &mut self,
+        run: &mut Run,
+        ctx: &Context<'_>,
+        action: &Action,
+        idx: usize,
+        notes: &mut Vec<String>,
+    ) -> Result<Cleared, StopReason> {
+        let Context {
+            window,
+            step_no,
+            review,
+            flagged,
+            seen,
+        } = *ctx;
+        if self.policy.mode == Mode::Advise && action.changes_state() {
+            run.report.actions_skipped += 1;
+            let why = format!(
+                "Action {idx} ({}) was not run: the agent is in advise mode. Explain with 'say' and 'annotate' instead.",
+                action.describe()
+            );
+            self.record(
+                "decision",
+                &serde_json::json!({ "step": step_no, "action": action, "verdict": "advise_mode" }),
+            );
+            notes.push(why);
+            return Ok(Cleared::Skip);
+        }
+
+        let mut risk = action.intrinsic_risk();
+        if let Some(r) = action.declared_risk() {
+            risk = risk.max(r);
+        }
+        if let Some(r) = review.risk_for(idx) {
+            risk = risk.max(r);
+        }
+        let query = Query {
+            risk,
+            app: window,
+            source: &run.source,
+            approved: run.approved.contains(&risk),
+            flagged: review.flagged(idx) || flagged,
+        };
+        match self.policy.evaluate(&query) {
+            Verdict::Deny(why) => {
+                run.report.actions_skipped += 1;
+                run.denials += 1;
+                self.record("decision", &serde_json::json!({ "step": step_no, "action": action, "risk": risk.label(), "verdict": "deny", "why": why }));
+                notes.push(format!("Action {idx} ({}) was denied by policy: {why}. Do not retry it; use 'ask' if the task cannot continue without it.", action.describe()));
+                if run.denials >= 3 {
+                    return Ok(Cleared::End(StopReason::Denied(why)));
+                }
+                Ok(Cleared::Skip)
+            }
+            Verdict::Ask(why) => {
+                run.report.confirmations_asked += 1;
+                let remember = run.source.trusted()
+                    && matches!(
+                        risk,
+                        Risk::Edit | Risk::Send | Risk::Purchase | Risk::Delete | Risk::System
+                    );
+                let card = ConfirmCard::for_risk(risk, action, &run.task, &why, remember);
+                if self.audit.screenshots() == ScreenshotPolicy::OnConfirm
+                    && let Some(frame) = seen
+                {
+                    let _ = self.audit.save_frame(frame, step_no, "confirm");
+                }
+                match self.confirm(run, &card).await {
+                    Ok(ConfirmOption::Approve) => {
+                        self.record("decision", &serde_json::json!({ "step": step_no, "action": action, "risk": risk.label(), "verdict": "approved" }));
+                    }
+                    Ok(ConfirmOption::ApproveForTask) => {
+                        run.approved.insert(risk);
+                        self.record("decision", &serde_json::json!({ "step": step_no, "action": action, "risk": risk.label(), "verdict": "approved_for_task" }));
+                    }
+                    Ok(_) => {
+                        run.report.actions_skipped += 1;
+                        run.denials += 1;
+                        self.record("decision", &serde_json::json!({ "step": step_no, "action": action, "risk": risk.label(), "verdict": "denied_by_operator" }));
+                        notes.push(format!("The operator denied action {idx} ({}). Ask what to change, or continue without it.", action.describe()));
+                        if run.denials >= 3 {
+                            return Ok(Cleared::End(StopReason::Stopped));
+                        }
+                        return Ok(Cleared::Skip);
+                    }
+                    Err(stop) => return Err(stop),
+                }
+                // The decision could not be recorded: the action does not run.
+                if let Some(stop) = self.audit_stopped() {
+                    return Ok(Cleared::End(stop));
+                }
+                Ok(Cleared::Go(risk))
+            }
+            Verdict::Allow => Ok(Cleared::Go(risk)),
+        }
+    }
+
+    /// One step of the turn loop.
+    async fn one_step(&mut self, run: &mut Run) -> Flow {
+        let window = match self.start_step(run).await {
+            Start::Go(window) => window,
+            Start::Again => return Flow::Continue,
+            Start::Finish(stop) => return Flow::Finish(stop),
+        };
 
         let (capture, image, geom) = match self.capture(run, &window).await {
             Ok(parts) => parts,
@@ -704,6 +994,7 @@ impl Agent {
                 return Flow::Continue;
             }
         };
+        let step_no = run.budget.steps() + 1;
         let part = match frame_to_part(
             &image,
             self.settings.image_format,
@@ -714,11 +1005,8 @@ impl Agent {
         };
         run.report.frames_sent += 1;
         if self.audit.screenshots() == ScreenshotPolicy::Always {
-            let _ = self
-                .audit
-                .save_frame(&image, run.budget.steps() + 1, "model");
+            let _ = self.audit.save_frame(&image, step_no, "model");
         }
-        let step_no = run.budget.steps() + 1;
         let mut message = ChatMessage::text(
             Role::User,
             prompt::step_message(step_no, image.width, image.height, &[]),
@@ -730,14 +1018,15 @@ impl Agent {
         let view = run.view(State::Thinking, "Thinking", None);
         let _ = self.platform.show(&view).await;
 
-        let system = prompt::system(self.settings.scope, image.width, image.height);
-        let request = ChatRequest {
-            messages: std::iter::once(ChatMessage::text(Role::System, system))
-                .chain(run.conversation.iter().cloned())
-                .collect(),
-            max_tokens: Some(self.settings.max_tokens),
-            temperature: self.settings.temperature.map(|t| t as f32),
-        };
+        let request = self.request(
+            run,
+            prompt::system(
+                LoopMode::Turn,
+                self.settings.scope,
+                image.width,
+                image.height,
+            ),
+        );
         let provider = Arc::clone(&self.provider);
         let pending = provider.chat(&request);
         tokio::pin!(pending);
@@ -783,6 +1072,7 @@ impl Agent {
                 .unwrap_or(0.0),
         );
         run.report.model_time += reply.latency;
+        run.report.model_calls += 1;
 
         let step = match parse_step(&reply.text) {
             Ok(step) => step,
@@ -807,48 +1097,7 @@ impl Agent {
         run.report.steps += 1;
         let step_no = run.budget.steps();
 
-        let input = GuardInput {
-            request: &run.task,
-            steering: &run.steering,
-            source: &run.source,
-            app: &window,
-            step: &step,
-            step_index: step_no,
-        };
-        let heuristics = self.heuristics.review(&input).await;
-        let heuristics = if self.policy.guard == GuardMode::Off {
-            heuristics.without_blocks()
-        } else {
-            heuristics
-        };
-        let review = match self.model_guard.as_ref() {
-            Some(g)
-                if self
-                    .policy
-                    .wants_model_guard(&heuristics, &step, step_no, &run.source) =>
-            {
-                guard::merge(heuristics, g.review(&input).await)
-            }
-            _ => heuristics,
-        };
-        run.add_usage(review.usage);
-        run.budget.add_cost(
-            self.provider
-                .pricing()
-                .map(|p| p.cost(&review.usage))
-                .unwrap_or(0.0),
-        );
-        self.record(
-            "guard",
-            &serde_json::json!({
-                "step": step_no,
-                "decision": format!("{:?}", review.decision),
-                "reviewer": review.reviewer,
-                "findings": review.findings,
-                "risks": review.risks.iter().map(|(i, r)| serde_json::json!({ "action": i, "risk": r.label() })).collect::<Vec<_>>(),
-            }),
-        );
-
+        let review = self.review(run, &window, &step, step_no).await;
         if review.decision == Decision::Block {
             run.blocks_in_row += 1;
             run.report.guard_blocks += 1;
@@ -898,40 +1147,12 @@ impl Agent {
             let action = raw.clamp_to(image.width as i32, image.height as i32);
             match &action {
                 Action::Say { text } => {
-                    run.said = Some(text.clone());
-                    run.bubble = Some(text.clone());
-                    self.say(AgentEvent::Say(text.clone()));
-                    let view = run.view(State::Acting, text.clone(), None);
-                    let _ = self.platform.show(&view).await;
+                    self.speak(run, text).await;
                     continue;
                 }
-                Action::Annotate {
-                    shape,
-                    x,
-                    y,
-                    w,
-                    h,
-                    label,
-                } => {
-                    let tl = geom.to_capture(Point::new(*x, *y));
-                    let br = geom.to_capture(Point::new(x + (*w).max(8), y + (*h).max(8)));
-                    let rect = Rect::new(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
-                    run.annotations.push(Annotation {
-                        shape: *shape,
-                        rect,
-                        label: label.clone(),
-                    });
-                    if run.annotations.len() > 8 {
-                        run.annotations.remove(0);
-                    }
-                    let view = run.view(
-                        State::Acting,
-                        run.said
-                            .clone()
-                            .unwrap_or_else(|| "Working on it".to_string()),
-                        None,
-                    );
-                    let _ = self.platform.show(&view).await;
+                Action::Annotate { .. } => {
+                    self.annotate(run, &geom, &action, image.width, image.height)
+                        .await;
                     continue;
                 }
                 Action::Wait { ms } => {
@@ -944,13 +1165,7 @@ impl Agent {
                     continue;
                 }
                 Action::Done { summary } => {
-                    run.bubble = Some(if summary.trim().is_empty() {
-                        "Done.".to_string()
-                    } else {
-                        summary.clone()
-                    });
-                    self.say(AgentEvent::Done(summary.clone()));
-                    terminal = Some(StopReason::Done(summary.clone()));
+                    terminal = Some(self.finish_line(run, summary));
                     break;
                 }
                 Action::Ask { text } => {
@@ -962,83 +1177,22 @@ impl Agent {
                 _ => {}
             }
 
-            if self.policy.mode == Mode::Advise && action.changes_state() {
-                run.report.actions_skipped += 1;
-                let why = format!(
-                    "Action {idx} ({}) was not run: the agent is in advise mode. Explain with 'say' and 'annotate' instead.",
-                    action.describe()
-                );
-                self.record("decision", &serde_json::json!({ "step": step_no, "action": action, "verdict": "advise_mode" }));
-                notes.push(why);
-                continue;
-            }
-
-            let mut risk = action.intrinsic_risk();
-            if let Some(r) = action.declared_risk() {
-                risk = risk.max(r);
-            }
-            if let Some(r) = review.risk_for(idx) {
-                risk = risk.max(r);
-            }
-            let query = Query {
-                risk,
-                app: &window,
-                source: &run.source,
-                approved: run.approved.contains(&risk),
-                flagged: review.flagged(idx) || step_flagged,
+            let ctx = Context {
+                window: &window,
+                step_no,
+                review: &review,
+                flagged: step_flagged,
+                seen: Some(&capture),
             };
-            match self.policy.evaluate(&query) {
-                Verdict::Deny(why) => {
-                    run.report.actions_skipped += 1;
-                    run.denials += 1;
-                    self.record("decision", &serde_json::json!({ "step": step_no, "action": action, "risk": risk.label(), "verdict": "deny", "why": why }));
-                    notes.push(format!("Action {idx} ({}) was denied by policy: {why}. Do not retry it; use 'ask' if the task cannot continue without it.", action.describe()));
-                    if run.denials >= 3 {
-                        terminal = Some(StopReason::Denied(why));
-                        break;
-                    }
-                    continue;
+            let risk = match self.clear_action(run, &ctx, &action, idx, &mut notes).await {
+                Err(stop) => return Flow::Finish(stop),
+                Ok(Cleared::Skip) => continue,
+                Ok(Cleared::End(stop)) => {
+                    terminal = Some(stop);
+                    break;
                 }
-                Verdict::Ask(why) => {
-                    run.report.confirmations_asked += 1;
-                    let remember = run.source.trusted()
-                        && matches!(
-                            risk,
-                            Risk::Edit | Risk::Send | Risk::Purchase | Risk::Delete | Risk::System
-                        );
-                    let card = ConfirmCard::for_risk(risk, &action, &run.task, &why, remember);
-                    if self.audit.screenshots() == ScreenshotPolicy::OnConfirm {
-                        let _ = self.audit.save_frame(&capture, step_no, "confirm");
-                    }
-                    match self.confirm(run, &card).await {
-                        Ok(ConfirmOption::Approve) => {
-                            self.record("decision", &serde_json::json!({ "step": step_no, "action": action, "risk": risk.label(), "verdict": "approved" }));
-                        }
-                        Ok(ConfirmOption::ApproveForTask) => {
-                            run.approved.insert(risk);
-                            self.record("decision", &serde_json::json!({ "step": step_no, "action": action, "risk": risk.label(), "verdict": "approved_for_task" }));
-                        }
-                        Ok(_) => {
-                            run.report.actions_skipped += 1;
-                            run.denials += 1;
-                            self.record("decision", &serde_json::json!({ "step": step_no, "action": action, "risk": risk.label(), "verdict": "denied_by_operator" }));
-                            notes.push(format!("The operator denied action {idx} ({}). Ask what to change, or continue without it.", action.describe()));
-                            if run.denials >= 3 {
-                                terminal = Some(StopReason::Stopped);
-                                break;
-                            }
-                            continue;
-                        }
-                        Err(stop) => return Flow::Finish(stop),
-                    }
-                }
-                Verdict::Allow => {}
-            }
-            // The decision could not be recorded: the action does not run.
-            if let Some(stop) = self.audit_stopped() {
-                terminal = Some(stop);
-                break;
-            }
+                Ok(Cleared::Go(risk)) => risk,
+            };
 
             // The operator reads what the agent is doing, never a step counter.
             let headline = run
@@ -1112,23 +1266,83 @@ impl Agent {
             }
         }
 
-        if !notes.is_empty() {
-            let joined = notes
-                .iter()
-                .map(|n| format!("Note from wingsuit: {n}"))
-                .collect::<Vec<_>>()
-                .join(
-                    "
-",
-                );
-            run.note(joined);
-        }
+        self.notes(run, &notes);
         match terminal {
             Some(stop) => Flow::Finish(stop),
             None => Flow::Continue,
         }
     }
 
+    /// Gives the model the notes a step collected, as one message.
+    fn notes(&mut self, run: &mut Run, notes: &[String]) {
+        if notes.is_empty() {
+            return;
+        }
+        let joined = notes
+            .iter()
+            .map(|n| format!("Note from wingsuit: {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        run.note(joined);
+    }
+
+    /// Shows a line of the agent's on the overlay and passes it to chat windows.
+    async fn speak(&self, run: &mut Run, text: &str) {
+        run.said = Some(text.to_string());
+        run.bubble = Some(text.to_string());
+        self.say(AgentEvent::Say(text.to_string()));
+        let view = run.view(State::Acting, text, None);
+        let _ = self.platform.show(&view).await;
+    }
+
+    /// Puts an annotation on the overlay, in capture pixels.
+    async fn annotate(
+        &self,
+        run: &mut Run,
+        geom: &ViewGeom,
+        action: &Action,
+        width: u32,
+        height: u32,
+    ) {
+        let Action::Annotate {
+            shape,
+            x,
+            y,
+            w,
+            h,
+            label,
+        } = action.clamp_to(width as i32, height as i32)
+        else {
+            return;
+        };
+        let tl = geom.to_capture(Point::new(x, y));
+        let br = geom.to_capture(Point::new(x + w.max(8), y + h.max(8)));
+        run.annotations.push(Annotation {
+            shape,
+            rect: Rect::new(tl.x, tl.y, br.x - tl.x, br.y - tl.y),
+            label,
+        });
+        if run.annotations.len() > 8 {
+            run.annotations.remove(0);
+        }
+        let headline = run
+            .said
+            .clone()
+            .unwrap_or_else(|| "Working on it".to_string());
+        let view = run.view(State::Acting, headline, None);
+        let _ = self.platform.show(&view).await;
+    }
+
+    /// The overlay's final bubble and the chat windows' last line for 'done'.
+    fn finish_line(&self, run: &mut Run, summary: &str) -> StopReason {
+        run.bubble = Some(if summary.trim().is_empty() {
+            "Done.".to_string()
+        } else {
+            summary.to_string()
+        });
+        self.say(AgentEvent::Done(summary.to_string()));
+        StopReason::Done(summary.to_string())
+    }
     /// Captures a fresh frame and makes it private: other windows blanked,
     /// then cut to the active one. The whole masked output is kept for the
     /// audit screenshots and the freshness check.
@@ -1357,5 +1571,40 @@ fn snippet(text: &str) -> String {
     s
 }
 
+/// What the gates need to know about the step an action belongs to.
+#[derive(Debug, Clone, Copy)]
+struct Context<'a> {
+    window: &'a WindowInfo,
+    step_no: u32,
+    review: &'a GuardReport,
+    /// The reviewer is worried about the step as a whole.
+    flagged: bool,
+    /// What the agent looked at, saved when the audit keeps confirmation screenshots.
+    seen: Option<&'a Frame>,
+}
+
+/// What the policy decided for one action.
+enum Cleared {
+    /// Run it, at this risk.
+    Go(Risk),
+    /// Leave it out; the model is told why.
+    Skip,
+    /// Leave it out and end the task here.
+    End(StopReason),
+}
+
+/// The agent tests, run once on each loop. The file reads `LOOP` to know which.
 #[cfg(test)]
-mod tests;
+mod tests {
+    const LOOP: LoopMode = LoopMode::Stream;
+    include!("agent/tests.rs");
+}
+
+#[cfg(test)]
+mod turn_tests {
+    const LOOP: LoopMode = LoopMode::Turn;
+    include!("agent/tests.rs");
+}
+
+#[cfg(test)]
+mod stream_tests;

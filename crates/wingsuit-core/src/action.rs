@@ -273,6 +273,61 @@ impl Action {
         }
     }
 
+    /// The point whose surroundings must still be there when the action runs:
+    /// where a click lands, where a drag begins.
+    pub fn anchor(&self) -> Option<Point> {
+        match self {
+            Action::Click { x, y, .. }
+            | Action::DoubleClick { x, y, .. }
+            | Action::Scroll { x, y, .. }
+            | Action::Zoom { x, y, .. } => Some(Point::new(*x, *y)),
+            Action::Drag { from, .. } => Some(*from),
+            _ => None,
+        }
+    }
+
+    /// The same action aimed at `at` instead of its anchor. A drag keeps
+    /// its length and direction.
+    pub fn retargeted(&self, at: Point) -> Action {
+        let Some(anchor) = self.anchor() else {
+            return self.clone();
+        };
+        let shift = |p: Point| Point::new(p.x + at.x - anchor.x, p.y + at.y - anchor.y);
+        match self {
+            Action::Click { button, risk, .. } => Action::Click {
+                x: at.x,
+                y: at.y,
+                button: *button,
+                risk: *risk,
+            },
+            Action::DoubleClick { risk, .. } => Action::DoubleClick {
+                x: at.x,
+                y: at.y,
+                risk: *risk,
+            },
+            Action::Scroll { dy, dx, .. } => Action::Scroll {
+                x: at.x,
+                y: at.y,
+                dy: *dy,
+                dx: *dx,
+            },
+            Action::Zoom {
+                direction, steps, ..
+            } => Action::Zoom {
+                x: at.x,
+                y: at.y,
+                direction: *direction,
+                steps: *steps,
+            },
+            Action::Drag { to, risk, .. } => Action::Drag {
+                from: at,
+                to: shift(*to),
+                risk: *risk,
+            },
+            other => other.clone(),
+        }
+    }
+
     /// Kept in model-image bounds.
     pub fn clamp_to(&self, width: i32, height: i32) -> Action {
         let c = |p: Point| Point::new(p.x.clamp(0, width - 1), p.y.clamp(0, height - 1));

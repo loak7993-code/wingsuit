@@ -38,6 +38,29 @@ pub enum PlatformError {
     Failed(String),
 }
 
+/// A flag the executor raises when a plan must stop while an input is only
+/// partly done, such as a drag. The platform checks it between the parts.
+#[derive(Debug, Clone, Default)]
+pub struct CancelFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl CancelFlag {
+    pub fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// How a partly cancellable input ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Injected,
+    /// Stopped part way and undone as far as the platform can.
+    Cancelled,
+}
+
 /// A desktop the agent can see and operate.
 #[async_trait]
 pub trait Platform: Send + Sync {
@@ -93,6 +116,18 @@ pub trait Platform: Send + Sync {
     fn poll_events(&self) -> Vec<PlatformEvent> {
         Vec::new()
     }
+
+    /// Injects one input, checking \`cancel\` between the parts of an input
+    /// that has parts (a drag). The default runs the action whole, as
+    /// [Self::perform] does, and never reports a cancellation.
+    async fn perform_cancellable(
+        &self,
+        action: &Action,
+        geom: &ViewGeom,
+        _cancel: &CancelFlag,
+    ) -> Result<Outcome, PlatformError> {
+        self.perform(action, geom).await.map(|_| Outcome::Injected)
+    }
 }
 
 struct FakeState {
@@ -109,6 +144,13 @@ struct FakeState {
     focus_polls: VecDeque<WindowInfo>,
     logical: Option<(u32, u32)>,
     confirm_delay: Duration,
+    /// When set, a drag is injected in this many steps with a pause between
+    /// them, as a real platform does, so a cancellation can land part way.
+    drag_steps: Option<(u32, Duration)>,
+    /// Drags that were cancelled part way, with the pointer put back where they began.
+    cancelled_drags: u32,
+    /// Marks on the screen that are not clicks: rectangles the test painted.
+    marks: Vec<(Rect, [u8; 3])>,
 }
 
 /// An in-memory desktop. Actions mark the frame so the loop observes "change",
@@ -139,6 +181,9 @@ impl FakePlatform {
                 focus_polls: VecDeque::new(),
                 logical: None,
                 confirm_delay: Duration::ZERO,
+                drag_steps: None,
+                cancelled_drags: 0,
+                marks: Vec::new(),
             })),
         }
     }
@@ -196,6 +241,72 @@ impl FakePlatform {
         f.captured = st.frame.captured;
         st.frame = f;
         self
+    }
+
+    /// A drag takes `steps` moves with a pause between them.
+    pub fn drag_steps(self, steps: u32, pause: Duration) -> Self {
+        self.lock().drag_steps = Some((steps, pause));
+        self
+    }
+
+    /// How many drags were cancelled part way.
+    pub fn cancelled_drags(&self) -> u32 {
+        self.lock().cancelled_drags
+    }
+
+    /// Paints a rectangle on the screen, as an app would draw a control.
+    pub fn draw(&self, rect: Rect, rgb: [u8; 3]) -> &Self {
+        let mut st = self.lock();
+        st.seq += 1;
+        let mut frame = st.frame.clone();
+        frame.seq = st.seq;
+        frame.fill(rect, rgb);
+        frame.masks.clear();
+        st.frame = frame;
+        st.marks.push((rect, rgb));
+        self
+    }
+
+    /// Erases a rectangle painted with [Self::draw], back to the background.
+    pub fn erase(&self, rect: Rect) -> &Self {
+        let mut st = self.lock();
+        st.seq += 1;
+        let mut frame = st.frame.clone();
+        frame.seq = st.seq;
+        frame.fill(rect, [30, 30, 36]);
+        frame.masks.clear();
+        st.frame = frame;
+        self
+    }
+
+    /// A distinctive, non-repeating texture for the rectangle, so a template
+    /// cut from it matches in one place only.
+    pub fn draw_texture(&self, rect: Rect) -> &Self {
+        let mut st = self.lock();
+        st.seq += 1;
+        let mut frame = st.frame.clone();
+        frame.seq = st.seq;
+        let mut seed = 0x2545_F491u32;
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
+                if x < 0 || y < 0 || x >= frame.width as i32 || y >= frame.height as i32 {
+                    continue;
+                }
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = 60 + (seed >> 24) as u8 % 3 * 75;
+                let i = (y as usize * frame.width as usize + x as usize) * 4;
+                let data = Arc::make_mut(&mut frame.data);
+                data[i..i + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        frame.masks.clear();
+        st.frame = frame;
+        self
+    }
+
+    /// Where the pointer is now, without waiting.
+    pub fn pointer_now(&self) -> Option<Point> {
+        self.lock().pointer
     }
 
     pub fn actions(&self) -> Vec<Action> {
@@ -321,13 +432,7 @@ impl Platform for FakePlatform {
                 st.pointer = Some(p);
                 paint(&mut frame, p, [240, 120, 60]);
             }
-            Action::Drag { from, to, .. } => {
-                let a = geom.to_capture(*from);
-                let b = geom.to_capture(*to);
-                paint(&mut frame, a, [120, 220, 120]);
-                paint(&mut frame, b, [120, 220, 120]);
-                st.pointer = Some(b);
-            }
+            Action::Drag { .. } => {}
             Action::Scroll { x, y, .. } | Action::Zoom { x, y, .. } => {
                 let p = geom.to_capture(Point::new(*x, *y));
                 paint(&mut frame, p, [200, 120, 220]);
@@ -339,6 +444,46 @@ impl Platform for FakePlatform {
         }
         st.frame = frame;
         Ok(())
+    }
+
+    async fn perform_cancellable(
+        &self,
+        action: &Action,
+        geom: &ViewGeom,
+        cancel: &CancelFlag,
+    ) -> Result<Outcome, PlatformError> {
+        let (steps, pause) = self.lock().drag_steps.unwrap_or((0, Duration::ZERO));
+        let Action::Drag { from, to, .. } = action else {
+            return self.perform(action, geom).await.map(|_| Outcome::Injected);
+        };
+        if steps == 0 {
+            return self.perform(action, geom).await.map(|_| Outcome::Injected);
+        }
+        let (a, b) = (geom.to_capture(*from), geom.to_capture(*to));
+        {
+            let mut st = self.lock();
+            st.seq += 1;
+            let mut frame = st.frame.clone();
+            frame.seq = st.seq;
+            paint(&mut frame, a, [120, 220, 120]);
+            st.frame = frame;
+            st.pointer = Some(a);
+        }
+        for i in 1..=steps {
+            tokio::time::sleep(pause).await;
+            if cancel.is_set() {
+                let mut st = self.lock();
+                st.cancelled_drags += 1;
+                st.pointer = Some(a);
+                return Ok(Outcome::Cancelled);
+            }
+            let t = i as f32 / steps as f32;
+            self.lock().pointer = Some(Point::new(
+                a.x + ((b.x - a.x) as f32 * t).round() as i32,
+                a.y + ((b.y - a.y) as f32 * t).round() as i32,
+            ));
+        }
+        self.perform(action, geom).await.map(|_| Outcome::Injected)
     }
 
     async fn show(&self, view: &OverlayView) -> Result<(), PlatformError> {

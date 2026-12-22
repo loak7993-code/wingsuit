@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use wingsuit_core::action::{Action, MouseButton};
-use wingsuit_core::agent::{Agent, AgentSettings, TaskReport};
+use wingsuit_core::agent::{Agent, AgentSettings, LoopMode, TaskReport};
 use wingsuit_core::audit::{Audit, ScreenshotPolicy, verify};
 use wingsuit_core::frame::{Frame, Point, Rect, ViewGeom, WindowInfo};
 use wingsuit_core::platform::{Caps, Platform, PlatformError};
@@ -455,6 +455,7 @@ pub async fn run(
         scope: Scope::ActiveWindow,
         mask_other_windows: true,
         history_images: 3,
+        r#loop: LoopMode::Stream,
         ..AgentSettings::default()
     };
     let platform_arc: Arc<dyn Platform> = Arc::new(app);

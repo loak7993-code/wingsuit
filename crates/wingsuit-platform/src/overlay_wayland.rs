@@ -298,6 +298,8 @@ struct OverlayState {
     keyboard_focus: bool,
     focus: Option<usize>,
     press: Option<(i32, i32, Option<Hit>)>,
+    /// A motion is under way and the next frame is due shortly.
+    animating: bool,
     rx: Receiver<OverlayCmd>,
     events: tokio::sync::mpsc::Sender<OverlayEvent>,
 }
@@ -407,6 +409,7 @@ impl OverlayState {
         }
         let (pw, ph) = self.pixel_size;
         let rendered = renderer.render(&self.view, pw, ph, self.focus);
+        self.animating = renderer.animating();
         let argb = rendered.to_argb8888();
         let image = self.image.as_mut().expect("checked above");
         let index = image.write(&argb)?;
@@ -800,6 +803,7 @@ fn run(
         keyboard_focus: false,
         focus: None,
         press: None,
+        animating: false,
         rx,
         events,
     };
@@ -945,8 +949,10 @@ fn run(
                 revents: 0,
             },
         ];
+        // While a motion runs the next frame is due in 16 ms; otherwise wait for an event.
+        let timeout = if state.animating { 16 } else { -1 };
         // SAFETY: poll only reads the two pollfd entries we just built.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
         if ready < 0 {
             let e = std::io::Error::last_os_error();
             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -965,6 +971,9 @@ fn run(
             && let Some(guard) = guard
         {
             guard.read().map_err(wl)?;
+        }
+        if ready == 0 && state.animating {
+            state.draw(&qh)?;
         }
     }
 }

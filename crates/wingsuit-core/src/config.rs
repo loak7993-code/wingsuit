@@ -237,12 +237,20 @@ pub struct Config {
 }
 
 /// The front desk that sorts messages into tasks and conversation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct RouterConfig {
-    /// Off when false. On by default, whenever the reviewer runs on this
-    /// machine, which is the only case where it saves any time.
+    /// Off when false. On by default whenever the front desk has somewhere to
+    /// run: an endpoint of its own, or a reviewer on this machine.
     pub enabled: Option<bool>,
+    /// An OpenAI-compatible endpoint on this machine for the front desk on its
+    /// own, such as "http://127.0.0.1:8077/v1", while the reviewer stays on
+    /// its cloud. Leave it out to use the reviewer's provider when that runs
+    /// on this machine. Every message you type goes through the front desk,
+    /// so it may only be local.
+    pub endpoint: Option<String>,
+    /// The model name that endpoint expects. Defaults to "local".
+    pub model: Option<String>,
 }
 
 /// The local model server.
@@ -268,7 +276,35 @@ impl Default for LocalConfig {
 impl Config {
     /// Whether the front desk sorts messages, given where the reviewer runs.
     pub fn router_enabled(&self, reviewer_is_local: bool) -> bool {
-        reviewer_is_local && self.router.enabled.unwrap_or(true)
+        if !self.router.enabled.unwrap_or(true) {
+            return false;
+        }
+        self.router.endpoint.is_some() || reviewer_is_local
+    }
+
+    /// The front desk's own provider, when it has an endpoint. `None` means it
+    /// shares the reviewer's.
+    pub fn router_provider(&self) -> Result<Option<Arc<dyn ChatProvider>>, String> {
+        let Some(endpoint) = &self.router.endpoint else {
+            return Ok(None);
+        };
+        if !provider::is_local_endpoint(endpoint) {
+            return Err(format!(
+                "router.endpoint is {endpoint}, which is not on this machine. The front desk reads every message you type, and only a local model answers fast enough to be worth it"
+            ));
+        }
+        let model = self
+            .router
+            .model
+            .clone()
+            .unwrap_or_else(|| "local".to_string());
+        let mut opts = self.http_options();
+        opts.json_mode = false;
+        opts.pricing = None;
+        opts.extra_body = None;
+        Ok(Some(Arc::new(provider::OpenAiCompat::new(
+            endpoint, None, &model, opts,
+        )?)))
     }
 
     pub fn parse(text: &str) -> Result<Config, String> {
@@ -667,10 +703,13 @@ audio_can_authorize = false
 trust_verified_voice = false
 
 [router]
-# When the reviewer runs on this machine, it also reads each message first: a
-# task goes to the agent, and conversation ("hi", "thanks") is answered on the
-# spot, with no screenshot and no cloud call. Set false to send every message
-# to the agent.
+# The front desk reads each message first: a task goes to the agent, and
+# conversation ("hi", "thanks") is answered on the spot, with no screenshot and
+# no cloud call. It runs on the reviewer's provider when that is on this
+# machine, or on an endpoint of its own while the reviewer stays on the cloud.
+# endpoint = "http://127.0.0.1:8077/v1"
+# model = "local"
+# Set false to send every message to the agent.
 # enabled = true
 
 [local]
@@ -681,8 +720,11 @@ trust_verified_voice = false
 # startup_seconds = 180
 
 [overlay]
-# "auto" follows the desktop theme; or "dark" / "light".
-theme = "auto"
+# "dark" is midnight, the same near-black navy and blue on every desktop;
+# "auto" follows the desktop's light or dark scheme; or "light".
+theme = "dark"
+# "blue" is Rune's blue; "auto" takes the desktop theme's accent.
+accent = "blue"
 # Surface opacity. Raised automatically when text contrast needs it.
 opacity = 0.92
 # Font family; empty picks a sensible installed one.
@@ -706,6 +748,38 @@ redact_secrets = true
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_front_desk_runs_on_its_own_endpoint_only_when_that_is_local() {
+        let base = "[provider]\nkind = \"openai\"\nmodel = \"m\"\nbase_url = \"https://main.example.com/v1\"\napi_key_env = \"WINGSUIT_TEST_KEY_UNSET\"\n";
+        let cfg = Config::parse(&format!(
+            "{base}[router]\nendpoint = \"http://127.0.0.1:8077/v1\"\n"
+        ))
+        .expect("config");
+        assert!(
+            cfg.router_enabled(false),
+            "an endpoint of its own is enough"
+        );
+        assert!(cfg.router_provider().expect("provider").is_some());
+        let cfg = Config::parse(&format!(
+            "{base}[router]\nendpoint = \"https://example.com/v1\"\n"
+        ))
+        .expect("config");
+        assert!(
+            cfg.router_provider().is_err(),
+            "every message you type would leave the machine"
+        );
+        let cfg = Config::parse(&format!(
+            "{base}[router]\nenabled = false\nendpoint = \"http://127.0.0.1:8077/v1\"\n"
+        ))
+        .expect("config");
+        assert!(!cfg.router_enabled(false), "off means off");
+        let cfg = Config::parse(base).expect("config");
+        assert!(!cfg.router_enabled(false), "nothing local, no front desk");
+        assert!(
+            cfg.router_enabled(true),
+            "a local reviewer doubles as the front desk"
+        );
+    }
 
     #[test]
     fn a_leading_tilde_in_the_key_command_is_expanded_by_hand() {

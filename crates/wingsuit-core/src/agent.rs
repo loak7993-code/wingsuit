@@ -726,7 +726,7 @@ impl Agent {
         run.conversation.push(message);
         run.trim_history(self.settings.history_images);
 
-        let view = run.view(State::Thinking, format!("Step {step_no}: thinking"), None);
+        let view = run.view(State::Thinking, "Thinking", None);
         let _ = self.platform.show(&view).await;
 
         let system = prompt::system(self.settings.scope, image.width, image.height);
@@ -876,7 +876,7 @@ impl Agent {
             .push(ChatMessage::text(Role::Assistant, reply.text.clone()));
 
         if run.step_mode && step.actions.iter().any(|a| a.changes_state()) {
-            let card = ConfirmCard::step_review(&step, step_no);
+            let card = ConfirmCard::step_review(&step);
             match self.confirm(run, &card).await {
                 Ok(ConfirmOption::Approve) => {}
                 Ok(ConfirmOption::ApproveForTask) => run.step_mode = false,
@@ -927,7 +927,7 @@ impl Agent {
                         State::Acting,
                         run.said
                             .clone()
-                            .unwrap_or_else(|| format!("Step {step_no}")),
+                            .unwrap_or_else(|| "Working on it".to_string()),
                         None,
                     );
                     let _ = self.platform.show(&view).await;
@@ -1039,10 +1039,11 @@ impl Agent {
                 break;
             }
 
+            // The operator reads what the agent is doing, never a step counter.
             let headline = run
                 .said
                 .clone()
-                .unwrap_or_else(|| format!("Step {step_no}"));
+                .unwrap_or_else(|| "Working on it".to_string());
             let view = run.view(State::Acting, headline, Some(action.describe()));
             let _ = self.platform.show(&view).await;
 

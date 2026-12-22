@@ -58,7 +58,10 @@ def main():
         rows = rows[: a.limit]
     sample = collate(rows[:2])
     supervised = [processor.tokenizer.decode(ids[lab != -100]) for ids, lab in zip(sample["input_ids"], sample["labels"])]
-    assert supervised == [r["messages"][-1]["content"] for r in rows[:2]], supervised
+    # The answer, then the end-of-turn token the model must learn to emit.
+    for got, row in zip(supervised, rows[:2]):
+        want = row["messages"][-1]["content"]
+        assert got.startswith(want) and got[len(want):].strip() == "<|im_end|>", (got, want)
     print(f"{len(rows)} examples; a pair is {tuple(sample['input_ids'].shape)} tokens", flush=True)
 
     model = get_peft_model(model, LoraConfig(

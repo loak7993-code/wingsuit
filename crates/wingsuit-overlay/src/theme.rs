@@ -88,7 +88,7 @@ pub struct Theme {
     pub text: Rgb,
     pub muted: Rgb,
     pub border: Rgb,
-    /// Used only where the operator must decide.
+    /// Used where the agent is at work and where the operator must decide.
     pub accent: Rgb,
     pub on_accent: Rgb,
     /// Annotation strokes: fixed neutrals so they read over any content.
@@ -211,7 +211,12 @@ mod tests {
 
     #[test]
     fn light_theme_text_is_readable_too() {
-        let theme = Theme::blend(&breeze_light(), &OverlayPrefs::default());
+        // The palette follows the desktop, as it does unless the user fixes the theme.
+        let prefs = OverlayPrefs {
+            theme: ThemeChoice::Auto,
+            ..OverlayPrefs::default()
+        };
+        let theme = Theme::blend(&breeze_light(), &prefs);
         assert!(!theme.dark);
         assert!(worst(&theme, theme.text) >= 4.5);
         assert!(worst(&theme, theme.muted) >= 4.5, "{:?}", theme.muted);

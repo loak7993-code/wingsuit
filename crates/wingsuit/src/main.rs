@@ -517,7 +517,7 @@ async fn run(cli: Cli) -> Result<()> {
 }
 
 /// Starts the local model server when the config names a command for it and
-/// nothing listens at the reviewer's endpoint yet.
+/// nothing listens at a local endpoint yet.
 async fn ensure_local_model(cfg: &Config, endpoint: Option<&str>) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let (Some(endpoint), Some(command)) = (endpoint, &cfg.local.serve_cmd) else {
@@ -917,7 +917,13 @@ async fn listen(paths: &Paths, desktop: &Desktop, stdin: bool) -> Result<()> {
     let _lock = hold_session_lock(paths)?;
     let (cfg, _) = load_config(paths)?;
     let rt = runtime(&cfg, desktop)?;
-    ensure_local_model(&rt.config, rt.guard_provider.endpoint()).await?;
+    // Either local model may need the server started: the reviewer's, or the front desk's own.
+    let front_desk_endpoint = rt.config.router.endpoint.as_deref();
+    ensure_local_model(
+        &rt.config,
+        front_desk_endpoint.or(rt.guard_provider.endpoint()),
+    )
+    .await?;
     let platform = connect(&rt.config, paths, desktop).await?;
     let (cmd_tx, cmd_rx) = mpsc::channel::<ipc::Command>(32);
     let (updates_tx, updates_rx) = broadcast::channel::<ipc::Update>(64);
@@ -945,7 +951,12 @@ async fn listen(paths: &Paths, desktop: &Desktop, stdin: bool) -> Result<()> {
         .endpoint()
         .is_some_and(wingsuit_core::provider::is_local_endpoint);
     let router = if cfg.router_enabled(reviewer_is_local) {
-        Some(rt.guard_provider.clone())
+        // The front desk's own endpoint when it has one; otherwise the reviewer's provider.
+        Some(
+            cfg.router_provider()
+                .map_err(anyhow::Error::msg)?
+                .unwrap_or_else(|| rt.guard_provider.clone()),
+        )
     } else {
         None
     };
@@ -1375,4 +1386,35 @@ fn start_session(dir: &std::path::Path, paths: &Paths) -> Result<()> {
     use std::os::unix::process::CommandExt;
     cmd.spawn().context("starting wingsuit listen")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod front_desk_live {
+    use super::*;
+
+    /// Run by hand with the local model server up:
+    /// cargo test -p wingsuit --bin wingsuit front_desk_live -- --ignored
+    #[test]
+    #[ignore]
+    fn the_users_config_sorts_a_greeting_as_conversation() {
+        let paths = Paths::discover().expect("paths");
+        let (cfg, _) = load_config(&paths).expect("config");
+        assert!(
+            cfg.router_enabled(false),
+            "the front desk needs its own endpoint"
+        );
+        let front_desk = cfg
+            .router_provider()
+            .expect("the front desk's provider")
+            .expect("its own endpoint");
+        let started = std::time::Instant::now();
+        let route = tokio::runtime::Runtime::new().expect("runtime").block_on(
+            wingsuit_core::router::route(front_desk.as_ref(), "hi there"),
+        );
+        eprintln!("answered in {:.2?}: {route:?}", started.elapsed());
+        assert!(
+            matches!(route, Some(wingsuit_core::router::Route::Chat(_))),
+            "a greeting is conversation"
+        );
+    }
 }

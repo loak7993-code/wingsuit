@@ -9,3 +9,5 @@ local/runs/
 local/hf-cache/
 local/llama.cpp/
 local/Vulkan-Headers/
+
+__pycache__/

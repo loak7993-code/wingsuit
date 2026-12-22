@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use wingsuit_core::ui::Palette;
+use wingsuit_core::ui::{OverlayPrefs, Palette};
 
 fn rgb(value: &str) -> Option<[u8; 3]> {
     let parts: Vec<u8> = value
@@ -117,6 +117,33 @@ pub fn detect() -> (Palette, &'static str) {
         ),
         None => (Palette::default(), "default"),
     }
+}
+
+/// The palette the overlay uses, given the user's preferences: the detected
+/// desktop palette, or Rune's midnight one, with the accent either from the
+/// desktop or the fixed blue.
+pub fn choose(prefs: &OverlayPrefs) -> (Palette, &'static str) {
+    use wingsuit_core::ui::{AccentChoice, ThemeChoice};
+    let (detected, source) = detect();
+    let blue = prefs.accent == AccentChoice::Blue;
+    let mut palette = match prefs.theme {
+        ThemeChoice::Dark => Palette::midnight(),
+        ThemeChoice::Auto | ThemeChoice::Light => detected,
+    };
+    if blue {
+        palette.accent = wingsuit_core::ui::BLUE;
+        palette.on_accent = [17, 17, 27];
+    }
+    let source = match (prefs.theme, blue) {
+        (ThemeChoice::Dark, true) => "midnight",
+        (ThemeChoice::Dark, false) => "midnight, desktop accent",
+        (_, true) => match detected.dark {
+            true => "desktop palette, blue accent",
+            false => "desktop palette (light), blue accent",
+        },
+        (_, false) => source,
+    };
+    (palette, source)
 }
 
 #[cfg(test)]

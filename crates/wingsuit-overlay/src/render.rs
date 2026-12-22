@@ -2,15 +2,43 @@
 //! in the middle when one is pending, and annotations drawn in place.
 
 use std::cmp;
+use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
-use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Rect as SkiaRect, Stroke, Transform};
+use tiny_skia::{
+    BlendMode, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect as SkiaRect, Stroke,
+    Transform,
+};
 use wingsuit_core::action::Shape;
 use wingsuit_core::frame::{Point, Rect};
-use wingsuit_core::ui::{ConfirmOption, OverlayPrefs, OverlayView, State, Tone};
+use wingsuit_core::ui::{ConfirmCard, ConfirmOption, OverlayPrefs, OverlayView, State, Tone};
 
 use crate::RgbaImage;
 use crate::theme::{Rgb, Theme};
+
+/// How far the overlay's motions have got. The fractions run from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Motion {
+    /// The bar fading and dropping in; back down to 0 on its way out.
+    pub reveal: f32,
+    /// The height the bar is drawn at, in pixels. It eases to the height the view needs.
+    pub bar_h: f32,
+    /// The agent's latest words fading in under the status row.
+    pub bubble: f32,
+    /// A decision card fading and rising in.
+    pub card: f32,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Motion {
+            reveal: 0.0,
+            bar_h: 0.0,
+            bubble: 0.0,
+            card: 0.0,
+        }
+    }
+}
 
 /// What the pointer landed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +104,20 @@ impl Layout {
     pub fn input_regions(&self) -> Vec<Rect> {
         [self.bar, self.card].into_iter().flatten().collect()
     }
+
+    fn empty(width: u32, height: u32) -> Self {
+        Layout {
+            width,
+            height,
+            bar: None,
+            card: None,
+            buttons: Vec::new(),
+            pause: None,
+            stop: None,
+            visible: false,
+            lines: None,
+        }
+    }
 }
 
 pub struct Renderer {
@@ -84,6 +126,15 @@ pub struct Renderer {
     family: String,
     theme: Theme,
     base_size: f32,
+    motion: Motion,
+    target: Motion,
+    /// When the last frame was drawn.
+    last: Option<Instant>,
+    /// The last view that was on screen, drawn while it fades out.
+    prev: Option<OverlayView>,
+    /// The bubble the motion last saw, so new words fade in again.
+    bubble_seen: Option<String>,
+    snap_next: bool,
 }
 
 const FALLBACK_FAMILIES: &[&str] = &[
@@ -119,6 +170,12 @@ impl Renderer {
             family,
             theme,
             base_size: prefs.font_size.clamp(11.0, 24.0),
+            motion: Motion::default(),
+            target: Motion::default(),
+            last: None,
+            prev: None,
+            bubble_seen: None,
+            snap_next: false,
         }
     }
 
@@ -258,8 +315,12 @@ impl Renderer {
         let bar_x = (width as f32 - bar_w) / 2.0;
         let bar_y = 8.0 * s;
         let row = 44.0 * s;
-        let detail_row = if view.detail.is_some() { 22.0 * s } else { 0.0 };
-        let bubble = self.bubble_height(view, bar_w - 48.0 * s, s);
+        let detail_row = if Self::shows_detail(view) {
+            22.0 * s
+        } else {
+            0.0
+        };
+        let bubble = self.bubble_height(view, bar_w - 56.0 * s, s);
         let bar = Rect::new(
             bar_x.round() as i32,
             bar_y.round() as i32,
@@ -369,7 +430,8 @@ impl Renderer {
         }
     }
 
-    /// Draws the view into a new straight-alpha image.
+    /// Draws the view into a new straight-alpha image. Consecutive calls step
+    /// the motion: the bar drops in, a reply fades in under it, a card rises in.
     pub fn render(
         &mut self,
         view: &OverlayView,
@@ -379,148 +441,84 @@ impl Renderer {
     ) -> RgbaImage {
         let mut pixmap =
             Pixmap::new(width, height).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
-        let layout = self.layout(view, width, height);
-        if layout.visible {
-            let s = self.scale(width, height);
-            let size = (self.base_size * s).max(12.0);
-            let small = (size * 0.88).max(11.5);
-            let pad = (10.0 * s).max(6.0);
-            let row = 44.0 * s;
-            let t = self.theme;
-            if let Some(bar) = layout.bar {
-                self.panel(&mut pixmap, bar, 6.0 * s, t.surface, t.opacity, t.border);
-                let ind = (12.0 * s).max(10.0) as i32;
-                let indicator = Rect::new(
-                    bar.x + (12.0 * s) as i32,
-                    bar.y + (row as i32 - ind) / 2,
-                    ind,
-                    ind,
-                );
-                self.indicator(&mut pixmap, indicator, view.state, t);
-                let text_top = bar.y as f32 + (row - line_h(size)) / 2.0;
-                let mut x = indicator.right() as f32 + 8.0 * s;
-                x += self.text(
-                    &mut pixmap,
-                    view.state.label(),
-                    x,
-                    text_top,
-                    size,
-                    Weight::MEDIUM,
-                    t.text,
-                ) + 8.0 * s;
-                let left = x;
-                let right = layout
-                    .pause
-                    .map(|r| r.x as f32 - 8.0 * s)
-                    .unwrap_or(bar.right() as f32 - pad);
-                let meter = Self::meter_text(view);
-                let meter_w = meter
-                    .as_ref()
-                    .map(|m| self.measure(m, small, Weight::NORMAL))
-                    .unwrap_or(0.0);
-                let headline_max = (right
-                    - left
-                    - if meter.is_some() {
-                        meter_w + 16.0 * s
-                    } else {
-                        0.0
-                    })
-                .max(0.0);
-                let headline = self.fit(&view.headline, headline_max, size, Weight::NORMAL);
-                self.text(
-                    &mut pixmap,
-                    &headline,
-                    left,
-                    text_top,
-                    size,
-                    Weight::NORMAL,
-                    t.text,
-                );
-                if let (Some(meter), true) = (meter, right - left > meter_w + 40.0) {
-                    self.text(
-                        &mut pixmap,
-                        &meter,
-                        right - meter_w,
-                        bar.y as f32 + (row - line_h(small)) / 2.0 + 1.0,
-                        small,
-                        Weight::NORMAL,
-                        t.muted,
-                    );
-                }
-                if let Some(pause) = layout.pause {
-                    let label = if view.state == State::Paused {
-                        "Resume"
-                    } else {
-                        "Pause"
-                    };
-                    self.button(
-                        &mut pixmap,
-                        pause,
-                        label,
-                        small,
-                        t,
-                        false,
-                        false,
-                        focus == Some(usize::MAX - 1),
-                    );
-                }
-                if let Some(stop) = layout.stop {
-                    self.button(
-                        &mut pixmap,
-                        stop,
-                        "Stop",
-                        small,
-                        t,
-                        false,
-                        false,
-                        focus == Some(usize::MAX),
-                    );
-                }
-                let mut after_detail =
-                    bar.y as f32 + 44.0 * s + if view.detail.is_some() { 22.0 * s } else { 0.0 };
-                if let Some(bubble) = view.bubble.as_deref().filter(|b| !b.trim().is_empty()) {
-                    let text_size = (self.base_size * s * 1.25).max(16.0);
-                    let lines = self.wrap(
-                        bubble,
-                        bar.w as f32 - 48.0 * s,
-                        text_size,
-                        Weight::NORMAL,
-                        8,
-                    );
-                    for line in &lines {
-                        self.text(
-                            &mut pixmap,
-                            line,
-                            bar.x as f32 + 24.0 * s,
-                            after_detail + 8.0 * s,
-                            text_size,
-                            Weight::NORMAL,
-                            t.text,
-                        );
-                        after_detail += line_h(text_size);
-                    }
-                }
-                if let Some(detail) = &view.detail {
-                    let mut detail = detail.clone();
-                    if let Some(target) = view
-                        .target
-                        .as_deref()
-                        .filter(|t| !t.is_empty() && view.state != State::Decision)
-                    {
-                        detail = format!("{detail}   in {target}");
-                    }
-                    let text = self.fit(&detail, bar.w as f32 - 24.0 * s, small, Weight::NORMAL);
-                    self.text(
-                        &mut pixmap,
-                        &text,
-                        bar.x as f32 + 12.0 * s,
-                        bar.y as f32 + row + (22.0 * s - line_h(small)) / 2.0,
-                        small,
-                        Weight::NORMAL,
-                        t.muted,
-                    );
-                }
+        let now = Instant::now();
+        // A pause between frames counts as one frame at most, so a bar that was
+        // hidden for a minute still drops in when it comes back.
+        let dt = match self.last {
+            None => f32::INFINITY,
+            Some(last) => now.duration_since(last).as_secs_f32().min(1.0 / 30.0),
+        };
+        let dt = if self.snap_next { f32::INFINITY } else { dt };
+        self.snap_next = false;
+        self.last = Some(now);
+        let visible = view.state.is_visible();
+        if visible && self.prev.as_ref() != Some(view) {
+            self.prev = Some(view.clone());
+        }
+        // On the way out the last view is drawn while it fades.
+        let leaving = !visible && self.motion.reveal > 0.0;
+        let held = leaving.then(|| self.prev.clone()).flatten();
+        let shown = if visible { Some(view) } else { held.as_ref() };
+        let layout = match shown {
+            Some(v) => self.layout(v, width, height),
+            None => Layout::empty(width, height),
+        };
+        let bubble = shown
+            .and_then(|v| v.bubble.as_deref())
+            .is_some_and(|b| !b.trim().is_empty());
+        if view.bubble != self.bubble_seen {
+            self.bubble_seen = view.bubble.clone();
+            if bubble {
+                self.motion.bubble = 0.0;
             }
+        }
+        let target = Motion {
+            reveal: if visible { 1.0 } else { 0.0 },
+            bar_h: if visible {
+                layout.bar.map_or(self.motion.bar_h, |b| b.h as f32)
+            } else {
+                self.motion.bar_h
+            },
+            bubble: if bubble { 1.0 } else { 0.0 },
+            card: if visible && layout.card.is_some() {
+                1.0
+            } else {
+                0.0
+            },
+        };
+        self.step_motion(dt, target);
+        self.target = target;
+        let m = self.motion;
+        let s = self.scale(width, height);
+        let t = self.theme;
+        if let (Some(v), Some(bar)) = (shown, layout.bar) {
+            // The bar drops in from above while it fades in; on the way out it only fades.
+            let lift = if visible {
+                ((1.0 - m.reveal) * -(14.0 * s)).round() as i32
+            } else {
+                0
+            };
+            if m.reveal >= 0.999 && lift == 0 {
+                self.draw_bar(&mut pixmap, v, &layout, bar, m.bar_h, focus);
+            } else {
+                let mut layer = Pixmap::new(width, height)
+                    .unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
+                self.draw_bar(&mut layer, v, &layout, bar, m.bar_h, focus);
+                pixmap.draw_pixmap(
+                    0,
+                    lift,
+                    layer.as_ref(),
+                    &PixmapPaint {
+                        opacity: m.reveal.clamp(0.0, 1.0),
+                        blend_mode: BlendMode::SourceOver,
+                        ..PixmapPaint::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        if visible {
             for annotation in &view.annotations {
                 self.annotation(
                     &mut pixmap,
@@ -531,74 +529,30 @@ impl Renderer {
                     s,
                 );
             }
-            if let (Some(card), Some(lines), Some(confirm)) =
-                (layout.card, &layout.lines, &view.confirm)
-            {
-                let inset = pad * 1.6;
-                let title_color = if confirm.tone == Tone::Decision {
-                    t.accent
-                } else {
-                    t.text
-                };
-                self.panel(&mut pixmap, card, 10.0 * s, t.surface, 1.0, t.border);
-                let inner = card.w as f32 - 2.0 * inset;
-                let x = card.x as f32 + inset;
-                let mut y = card.y as f32 + inset;
-                let title = self.fit(&confirm.title, inner, lines.title_size, Weight::BOLD);
-                self.text(
-                    &mut pixmap,
-                    &title,
-                    x,
-                    y,
-                    lines.title_size,
-                    Weight::BOLD,
-                    title_color,
+        }
+        let confirm = shown.and_then(|v| v.confirm.as_ref());
+        if m.card > 0.004
+            && let (Some(card), Some(lines), Some(confirm)) =
+                (layout.card, layout.lines.as_ref(), confirm)
+        {
+            if m.card >= 0.999 {
+                self.draw_card(&mut pixmap, card, lines, confirm, &layout, focus);
+            } else {
+                let mut layer = Pixmap::new(width, height)
+                    .unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
+                self.draw_card(&mut layer, card, lines, confirm, &layout, focus);
+                pixmap.draw_pixmap(
+                    0,
+                    ((1.0 - m.card) * 14.0 * s).round() as i32,
+                    layer.as_ref(),
+                    &PixmapPaint {
+                        opacity: m.card,
+                        blend_mode: BlendMode::SourceOver,
+                        ..PixmapPaint::default()
+                    },
+                    Transform::identity(),
+                    None,
                 );
-                y += line_h(lines.title_size) + 4.0 * s;
-                for line in &lines.body {
-                    self.text(&mut pixmap, line, x, y, lines.size, Weight::NORMAL, t.text);
-                    y += line_h(lines.size);
-                }
-                y += 4.0 * s;
-                for line in &lines.context {
-                    self.text(
-                        &mut pixmap,
-                        line,
-                        x,
-                        y,
-                        lines.small,
-                        Weight::NORMAL,
-                        t.muted,
-                    );
-                    y += line_h(lines.small);
-                }
-                if !lines.context.is_empty() {
-                    y += 2.0 * s;
-                }
-                for line in &lines.why {
-                    self.text(
-                        &mut pixmap,
-                        line,
-                        x,
-                        y,
-                        lines.small,
-                        Weight::NORMAL,
-                        t.muted,
-                    );
-                    y += line_h(lines.small);
-                }
-                for (i, (rect, option)) in layout.buttons.iter().enumerate() {
-                    self.button(
-                        &mut pixmap,
-                        *rect,
-                        Self::button_label(*option),
-                        lines.small,
-                        t,
-                        i == 0,
-                        confirm.tone == Tone::Decision,
-                        focus == Some(i),
-                    );
-                }
             }
         }
         RgbaImage {
@@ -608,32 +562,248 @@ impl Renderer {
         }
     }
 
-    fn meter_text(view: &OverlayView) -> Option<String> {
-        if !matches!(
-            view.state,
-            State::Listening | State::Thinking | State::Acting | State::Paused | State::Decision
-        ) {
-            return None;
-        }
-        let m = &view.meter;
-        let mut parts = Vec::new();
-        if m.max_steps > 0 {
-            parts.push(format!("step {}/{}", m.step, m.max_steps));
-        }
-        if m.elapsed_seconds > 0 {
-            parts.push(format!("{}s", m.elapsed_seconds));
-        }
-        if m.tokens > 0 {
-            parts.push(if m.tokens >= 1000 {
-                format!("{:.1}k tok", m.tokens as f64 / 1000.0)
+    /// Moves each value a frame's worth toward where it is going. The first
+    /// frame lands at once, so a picture drawn on its own is never half faded.
+    fn step_motion(&mut self, dt: f32, target: Motion) {
+        let ease = |v: f32, t: f32, tau: f32, tolerance: f32| {
+            let n = v + (t - v) * (1.0 - (-dt / tau).exp());
+            if (n - t).abs() < tolerance { t } else { n }
+        };
+        let m = &mut self.motion;
+        m.reveal = ease(m.reveal, target.reveal, 0.07, 0.004);
+        m.bar_h = ease(m.bar_h, target.bar_h, 0.09, 0.25);
+        m.bubble = ease(m.bubble, target.bubble, 0.07, 0.004);
+        m.card = ease(m.card, target.card, 0.08, 0.004);
+    }
+
+    /// True while a motion is still under way, so the overlay keeps drawing frames.
+    pub fn animating(&self) -> bool {
+        let (m, t) = (self.motion, self.target);
+        (m.reveal - t.reveal).abs() > 0.004
+            || (m.bar_h - t.bar_h).abs() > 0.25
+            || (m.bubble - t.bubble).abs() > 0.004
+            || (m.card - t.card).abs() > 0.004
+    }
+
+    /// The next frame lands settled, for snapshots and the demo.
+    pub fn settle(&mut self) {
+        self.snap_next = true;
+    }
+
+    /// The status bar: the state, what the agent is doing, Pause and Stop, and
+    /// its latest words as a bubble underneath. `bar_h` is the height it is
+    /// drawn at while it grows to make room for that bubble.
+    fn draw_bar(
+        &mut self,
+        px: &mut Pixmap,
+        view: &OverlayView,
+        layout: &Layout,
+        full: Rect,
+        bar_h: f32,
+        focus: Option<usize>,
+    ) {
+        let s = self.scale(layout.width, layout.height);
+        let size = (self.base_size * s).max(12.0);
+        let small = (size * 0.88).max(11.5);
+        let pad = (10.0 * s).max(6.0);
+        let row = 44.0 * s;
+        let t = self.theme;
+        let bar = Rect::new(
+            full.x,
+            full.y,
+            full.w,
+            bar_h.round().max(row.round()) as i32,
+        );
+        self.panel(px, bar, 6.0 * s, t.surface, t.opacity, t.border);
+        let ind = (12.0 * s).max(10.0) as i32;
+        let indicator = Rect::new(
+            bar.x + (12.0 * s) as i32,
+            bar.y + (row as i32 - ind) / 2,
+            ind,
+            ind,
+        );
+        self.indicator(px, indicator, view.state, t);
+        let text_top = bar.y as f32 + (row - line_h(size)) / 2.0;
+        let mut x = indicator.right() as f32 + 8.0 * s;
+        x += self.text(
+            px,
+            view.state.label(),
+            x,
+            text_top,
+            size,
+            Weight::MEDIUM,
+            t.text,
+        ) + 8.0 * s;
+        let left = x;
+        let right = layout
+            .pause
+            .map(|r| r.x as f32 - 8.0 * s)
+            .unwrap_or(bar.right() as f32 - pad);
+        let headline = self.fit(
+            &view.headline,
+            (right - left).max(0.0),
+            size,
+            Weight::NORMAL,
+        );
+        self.text(px, &headline, left, text_top, size, Weight::NORMAL, t.text);
+        if let Some(pause) = layout.pause {
+            let label = if view.state == State::Paused {
+                "Resume"
             } else {
-                format!("{} tok", m.tokens)
-            });
+                "Pause"
+            };
+            self.button(
+                px,
+                pause,
+                label,
+                small,
+                t,
+                false,
+                false,
+                focus == Some(usize::MAX - 1),
+            );
         }
-        if let Some(c) = m.cost {
-            parts.push(format!("${c:.3}"));
+        if let Some(stop) = layout.stop {
+            self.button(
+                px,
+                stop,
+                "Stop",
+                small,
+                t,
+                false,
+                false,
+                focus == Some(usize::MAX),
+            );
         }
-        (!parts.is_empty()).then(|| parts.join(" | "))
+        let detail_row = if Self::shows_detail(view) {
+            22.0 * s
+        } else {
+            0.0
+        };
+        if let Some(detail) = view.detail.as_deref().filter(|_| Self::shows_detail(view)) {
+            let text = self.fit(detail, bar.w as f32 - 24.0 * s, small, Weight::NORMAL);
+            self.text(
+                px,
+                &text,
+                bar.x as f32 + 12.0 * s,
+                bar.y as f32 + row + (22.0 * s - line_h(small)) / 2.0,
+                small,
+                Weight::NORMAL,
+                t.muted,
+            );
+        }
+        if let Some(bubble) = view.bubble.as_deref().filter(|b| !b.trim().is_empty()) {
+            let text_size = (self.base_size * s * 1.25).max(16.0);
+            let lines = self.wrap(
+                bubble,
+                bar.w as f32 - 56.0 * s,
+                text_size,
+                Weight::NORMAL,
+                8,
+            );
+            let top = bar.y as f32 + row + detail_row + 8.0 * s;
+            // Only the part of the bubble the bar has grown to hold is shown, fading in.
+            let room = (bar.bottom() as f32 - top).max(0.0).round() as u32;
+            if room > 0 && bar.w > 0 {
+                let mut layer = Pixmap::new(bar.w as u32, room).expect("bubble layer");
+                let mut y = 0.0;
+                for line in &lines {
+                    self.text(
+                        &mut layer,
+                        line,
+                        // Under the row's text, which starts after the indicator and its gap.
+                        32.0 * s,
+                        y,
+                        text_size,
+                        Weight::NORMAL,
+                        t.text,
+                    );
+                    y += line_h(text_size);
+                }
+                px.draw_pixmap(
+                    bar.x,
+                    top.round() as i32,
+                    layer.as_ref(),
+                    &PixmapPaint {
+                        opacity: self.motion.bubble,
+                        blend_mode: BlendMode::SourceOver,
+                        ..PixmapPaint::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// The second line of the bar is for the reason a task is paused or has
+    /// stopped, in plain words. While the agent works, what it is doing is the
+    /// headline; coordinates, app names and counters stay out of sight.
+    fn shows_detail(view: &OverlayView) -> bool {
+        matches!(view.state, State::Paused | State::Error) && view.detail.is_some()
+    }
+
+    fn draw_card(
+        &mut self,
+        px: &mut Pixmap,
+        card: Rect,
+        lines: &CardLines,
+        confirm: &ConfirmCard,
+        layout: &Layout,
+        focus: Option<usize>,
+    ) {
+        let s = self.scale(layout.width, layout.height);
+        let pad = (10.0 * s).max(6.0);
+        let inset = pad * 1.6;
+        let t = self.theme;
+        let title_color = if confirm.tone == Tone::Decision {
+            t.accent
+        } else {
+            t.text
+        };
+        self.panel(px, card, 10.0 * s, t.surface, 1.0, t.border);
+        let inner = card.w as f32 - 2.0 * inset;
+        let x = card.x as f32 + inset;
+        let mut y = card.y as f32 + inset;
+        let title = self.fit(&confirm.title, inner, lines.title_size, Weight::BOLD);
+        self.text(
+            px,
+            &title,
+            x,
+            y,
+            lines.title_size,
+            Weight::BOLD,
+            title_color,
+        );
+        y += line_h(lines.title_size) + 4.0 * s;
+        for line in &lines.body {
+            self.text(px, line, x, y, lines.size, Weight::NORMAL, t.text);
+            y += line_h(lines.size);
+        }
+        y += 4.0 * s;
+        for line in &lines.context {
+            self.text(px, line, x, y, lines.small, Weight::NORMAL, t.muted);
+            y += line_h(lines.small);
+        }
+        if !lines.context.is_empty() {
+            y += 2.0 * s;
+        }
+        for line in &lines.why {
+            self.text(px, line, x, y, lines.small, Weight::NORMAL, t.muted);
+            y += line_h(lines.small);
+        }
+        for (i, (rect, option)) in layout.buttons.iter().enumerate() {
+            self.button(
+                px,
+                *rect,
+                Self::button_label(*option),
+                lines.small,
+                t,
+                i == 0,
+                confirm.tone == Tone::Decision,
+                focus == Some(i),
+            );
+        }
     }
 
     fn panel(
@@ -704,7 +874,7 @@ impl Renderer {
     /// Shape-coded indicator so state never relies on colour alone.
     fn indicator(&self, pixmap: &mut Pixmap, r: Rect, state: State, t: Theme) {
         let c = match state {
-            State::Decision => t.accent,
+            State::Decision | State::Listening | State::Thinking | State::Acting => t.accent,
             State::Paused => t.muted,
             _ => t.text,
         };
@@ -1017,8 +1187,8 @@ mod tests {
     fn view(state: State) -> OverlayView {
         OverlayView {
             state,
-            headline: "Step 3: opening the export dialog".into(),
-            detail: Some("click at (120, 80)".into()),
+            headline: "Opening the export dialog".into(),
+            detail: Some("Paused by you".into()),
             bubble: Some("Opening the export dialog, then I will pick PDF.".into()),
             annotations: vec![],
             confirm: None,
@@ -1168,6 +1338,7 @@ mod tests {
             if state == State::Error {
                 v.detail = Some("model provider failed: HTTP 401".into());
             }
+            r.settle();
             let img = r.render(&v, 1280, 720, None);
             assert!(!img.is_blank(), "{state:?}");
             if state == State::Paused {
@@ -1178,6 +1349,41 @@ mod tests {
                 snapshot("done-1280", &img);
             }
         }
+    }
+
+    #[test]
+    fn the_bar_moves_in_and_out() {
+        let mut r = Renderer::new(Theme::default(), &OverlayPrefs::default());
+        let mut v = view(State::Acting);
+        v.detail = None;
+        let img = r.render(&v, 1280, 720, None);
+        assert!(!img.is_blank(), "the first frame lands whole");
+        assert!(!r.animating());
+        // The bar fades out instead of vanishing, then is gone.
+        let idle = OverlayView::idle();
+        let img = r.render(&idle, 1280, 720, None);
+        assert!(!img.is_blank(), "still on screen on the way out");
+        assert!(r.animating(), "the overlay keeps drawing frames");
+        r.settle();
+        assert!(r.render(&idle, 1280, 720, None).is_blank());
+        assert!(!r.animating());
+        // A new bubble fades in: the frame right after is not settled.
+        v.bubble = Some("Here is what I found.".into());
+        let _ = r.render(&v, 1280, 720, None);
+        assert!(r.animating());
+    }
+
+    #[test]
+    fn the_second_line_is_for_paused_and_stopped_only() {
+        let mut r = Renderer::new(Theme::default(), &OverlayPrefs::default());
+        let mut v = view(State::Acting);
+        v.detail = Some("click at (120, 80)".into());
+        let working = r.layout(&v, 1280, 720).bar.expect("bar").h;
+        v.state = State::Paused;
+        let paused = r.layout(&v, 1280, 720).bar.expect("bar").h;
+        assert!(paused > working, "a reason to read makes the bar taller");
+        v.state = State::Done;
+        assert_eq!(r.layout(&v, 1280, 720).bar.expect("bar").h, working);
     }
 
     #[test]

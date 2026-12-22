@@ -386,13 +386,13 @@ pub async fn run(
     let audit_dir = out.join("audit");
     let _ = std::fs::remove_dir_all(&audit_dir);
 
-    let (palette, source) = wingsuit_platform::theme::detect();
+    let prefs = OverlayPrefs::default();
+    let (palette, source) = wingsuit_platform::theme::choose(&prefs);
     println!(
         "Demo on the {source} palette ({}). Frames go to {}",
         if palette.dark { "dark" } else { "light" },
         frames_dir.display()
     );
-    let prefs = OverlayPrefs::default();
     let theme = wingsuit_overlay::Theme::blend(&palette, &prefs);
 
     let slot = wingsuit_platform::FrameSlot::new();
@@ -494,6 +494,7 @@ pub async fn run(
         );
         if key != last_key {
             last_key = key;
+            renderer.settle();
             let overlay = renderer.render(&view, W, H, None);
             let mut frame = frame.unwrap_or_else(|| Frame::blank(W, H, [0, 0, 0], 0));
             if let Some(p) = pointer {
@@ -510,6 +511,7 @@ pub async fn run(
     let report = handle.await?;
     let _ = start;
     let view = platform_arc.last_view();
+    renderer.settle();
     let overlay = renderer.render(&view, W, H, None);
     let frame = slot
         .latest()

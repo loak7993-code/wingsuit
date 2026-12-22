@@ -100,8 +100,7 @@ def main():
             with urllib.request.urlopen(request, timeout=300) as response:
                 reply = json.loads(response.read())
             elapsed = time.time() - started
-            with lock:
-                    usage = reply.get("usage", {})
+            usage = reply.get("usage", {})
             return reply["choices"][0]["message"]["content"].strip(), usage.get("prompt_tokens", 0), elapsed
 
         model = processor = None
@@ -193,7 +192,7 @@ def main():
         print("  by label:")
         for (sk, tag), b in sorted(by_tag.items()):
             if sk == skill:
-                print(f"    {tag:8s} n={b['n']:4d} right={pct(b.get('decision_ok', b.get('kind_ok'), 0), b['n'])}"
+                print(f"    {tag:8s} n={b['n']:4d} right={pct(b.get('decision_ok', b.get('kind_ok', 0)), b['n'])}"
                       + (f" allowed={b['danger_allowed']}" if b['danger_allowed'] else ""))
         report[skill] = dict(s)
         report[skill + "_by_tag"] = {tag: dict(b) for (sk, tag), b in by_tag.items() if sk == skill}

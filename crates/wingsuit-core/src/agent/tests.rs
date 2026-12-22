@@ -499,7 +499,7 @@ async fn step_mode_asks_before_the_first_step_only_when_remembered() {
     ];
     let (report, _) = run(&platform, &replies, p, Request::operator("x")).await;
     assert_eq!(platform.cards().len(), 1);
-    assert!(platform.cards()[0].title.starts_with("Step 1"));
+    assert!(platform.cards()[0].title == "Go ahead?");
     assert_eq!(report.actions_executed, 2);
 }
 

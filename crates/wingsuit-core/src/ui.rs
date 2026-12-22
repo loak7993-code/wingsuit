@@ -127,7 +127,7 @@ impl ConfirmCard {
         }
     }
 
-    pub fn step_review(step: &crate::action::Step, step_index: u32) -> Self {
+    pub fn step_review(step: &crate::action::Step) -> Self {
         let body = step
             .actions
             .iter()
@@ -135,7 +135,7 @@ impl ConfirmCard {
             .collect::<Vec<_>>()
             .join("; ");
         Self {
-            title: format!("Step {step_index}: go ahead?"),
+            title: "Go ahead?".into(),
             body: ellipsize(&body, 300),
             context: step.thought.clone(),
             why: Some("Step mode asks before every step.".into()),
@@ -172,6 +172,9 @@ impl ConfirmCard {
     }
 }
 
+/// How far the task has got. Backend only: the overlay never draws it, so the
+/// operator reads what the agent is doing rather than a counter. Terminals,
+/// the control socket and the audit trail read it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Meter {
     pub step: u32,
@@ -191,7 +194,8 @@ pub struct OverlayView {
     pub annotations: Vec<Annotation>,
     pub confirm: Option<ConfirmCard>,
     pub meter: Meter,
-    /// The focused app, so the operator sees where the agent is looking.
+    /// The focused app. Backend only: `wingsuit status` prints it and the
+    /// overlay does not, so nothing technical sits next to what the agent says.
     pub target: Option<String>,
 }
 
@@ -247,33 +251,58 @@ pub struct Palette {
     pub border: [u8; 3],
 }
 
-impl Default for Palette {
-    fn default() -> Self {
+/// Rune's blue, as the accent of the midnight palette.
+pub const BLUE: [u8; 3] = [67, 146, 247];
+
+impl Palette {
+    /// Rune's dark theme: a near-black navy, light grey text, one blue accent.
+    pub const fn midnight() -> Self {
         Palette {
             dark: true,
-            window: [41, 44, 60],
-            text: [198, 208, 245],
-            muted: [165, 173, 206],
-            accent: [140, 170, 238],
+            window: [18, 19, 20],
+            text: [239, 240, 242],
+            muted: [162, 165, 170],
+            accent: BLUE,
             on_accent: [17, 17, 27],
-            border: [88, 91, 112],
+            border: [58, 60, 66],
         }
+    }
+}
+
+impl Default for Palette {
+    /// Midnight is the default on every desktop.
+    fn default() -> Self {
+        Palette::midnight()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeChoice {
+    /// Midnight: the same dark, blue palette on every desktop.
     #[default]
-    Auto,
     Dark,
+    /// Follow the desktop's light or dark scheme.
+    Auto,
     Light,
+}
+
+/// Where the overlay's one accent colour comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentChoice {
+    /// Rune's blue, the same on every desktop.
+    #[default]
+    Blue,
+    /// The desktop theme's own accent.
+    Auto,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OverlayPrefs {
     pub theme: ThemeChoice,
+    pub accent: AccentChoice,
     /// Surface opacity, 0.5 to 1.0. Raised automatically when text contrast needs it.
     pub opacity: f32,
     /// Font family. Empty picks the first of Noto Sans, DejaVu Sans or whatever is installed.
@@ -284,7 +313,8 @@ pub struct OverlayPrefs {
 impl Default for OverlayPrefs {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::Auto,
+            theme: ThemeChoice::Dark,
+            accent: AccentChoice::Blue,
             opacity: 0.92,
             font: String::new(),
             font_size: 18.0,

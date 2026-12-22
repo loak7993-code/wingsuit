@@ -178,7 +178,7 @@ pub async fn connect(opts: LinuxOptions) -> Result<Arc<LinuxPlatform>, SetupErro
 
     let (overlay, events) = if opts.overlay {
         let (tx, rx) = mpsc::channel(16);
-        let (palette, _) = crate::theme::detect();
+        let (palette, _) = crate::theme::choose(&opts.overlay_prefs);
         let options = OverlayOptions {
             logical,
             pixel_size: pixel,

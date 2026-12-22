@@ -19,6 +19,7 @@ use crate::frame::{Frame, ImageFormat, Point, Rect, ViewGeom, WindowInfo};
 use crate::guard::{self, Decision, Guard, GuardInput};
 use crate::platform::Platform;
 use crate::policy::{GuardMode, Limits, Mode, Policy, Query, Scope, Verdict};
+use crate::privacy;
 use crate::prompt;
 use crate::provenance::{Request, Source};
 use crate::provider::{
@@ -1128,13 +1129,15 @@ impl Agent {
         }
     }
 
-    /// Captures a fresh frame, blanks other windows and crops to the active one when possible.
+    /// Captures a fresh frame and makes it private: other windows blanked,
+    /// then cut to the active one. The whole masked output is kept for the
+    /// audit screenshots and the freshness check.
     async fn capture(
         &mut self,
         run: &mut Run,
         window: &WindowInfo,
     ) -> Result<(Frame, Frame, ViewGeom), crate::platform::PlatformError> {
-        let mut frame = match self
+        let frame = match self
             .platform
             .frame_after(run.last_seq, Duration::from_millis(1500))
             .await
@@ -1143,43 +1146,23 @@ impl Agent {
             Err(_) => self.platform.latest_frame().await?,
         };
         run.last_seq = run.last_seq.max(frame.seq);
-        if self.settings.mask_other_windows
+        let occluders = if self.settings.mask_other_windows
             && let Ok(rects) = self.platform.occluding_windows().await
         {
-            for r in rects {
-                frame.fill(r, [0, 0, 0]);
-            }
-        }
-        let mut geom = ViewGeom::IDENTITY;
-        let mut model = frame.clone();
-        if self.settings.scope == Scope::ActiveWindow
-            && let (Some(rect), Some((lw, lh))) = (window.geometry, self.platform.logical_size())
-            && lw > 0
-            && lh > 0
-            && !rect.is_empty()
-        {
-            let sx = frame.width as f64 / lw as f64;
-            let sy = frame.height as f64 / lh as f64;
-            let px = Rect::new(
-                (rect.x as f64 * sx).round() as i32,
-                (rect.y as f64 * sy).round() as i32,
-                (rect.w as f64 * sx).round() as i32,
-                (rect.h as f64 * sy).round() as i32,
-            );
-            model = frame.crop(px);
-            geom = ViewGeom {
-                offset: Point::new(px.x, px.y),
-                scale: 1.0,
-            };
-        }
-        if model.width > self.settings.max_image_width
-            || model.height > self.settings.max_image_width
-        {
-            let before = (model.width, model.height);
-            model = model.resize_max(self.settings.max_image_width, self.settings.max_image_width);
-            geom.scale *= before.0 as f32 / model.width as f32;
-        }
-        Ok((frame, model, geom))
+            rects
+        } else {
+            Vec::new()
+        };
+        let crop = privacy::crop_rect(
+            &frame,
+            window,
+            self.settings.scope,
+            self.platform.logical_size(),
+        );
+        let full = privacy::mask(&frame, &occluders);
+        let view = privacy::cut(full.clone(), window, crop);
+        let (model, geom) = view.model_image(self.settings.max_image_width);
+        Ok((full, model, geom))
     }
 
     /// Injects one action after the freshness checks and pacing.

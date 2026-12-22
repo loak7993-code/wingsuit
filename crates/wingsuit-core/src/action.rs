@@ -268,7 +268,7 @@ impl Action {
             | Action::Move { x, y }
             | Action::Scroll { x, y, .. }
             | Action::Zoom { x, y, .. } => Some(Point::new(*x, *y)),
-            Action::Drag { from, .. } => Some(*from),
+            Action::Drag { to, .. } => Some(*to),
             _ => None,
         }
     }

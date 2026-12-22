@@ -27,6 +27,18 @@ pub enum ScreenshotPolicy {
 enum State {
     Disabled,
     Open(std::sync::Arc<std::sync::Mutex<Open>>),
+    /// For tests: a trail that cannot be written to.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Broken,
+}
+
+#[cfg(test)]
+impl Audit {
+    pub fn broken() -> Self {
+        Self {
+            state: std::sync::Arc::new(State::Broken),
+        }
+    }
 }
 
 struct Open {
@@ -84,19 +96,22 @@ impl Audit {
     pub fn path(&self) -> Option<PathBuf> {
         match &*self.state {
             State::Open(o) => Some(o.lock().unwrap_or_else(|e| e.into_inner()).path.clone()),
-            State::Disabled => None,
+            State::Disabled | State::Broken => None,
         }
     }
 
     pub fn screenshots(&self) -> ScreenshotPolicy {
         match &*self.state {
             State::Open(o) => o.lock().unwrap_or_else(|e| e.into_inner()).screenshots,
-            State::Disabled => ScreenshotPolicy::None,
+            State::Disabled | State::Broken => ScreenshotPolicy::None,
         }
     }
 
     /// Appends one record. Errors are returned so callers can decide to stop.
     pub fn record(&self, kind: &str, data: &impl Serialize) -> io::Result<()> {
+        if matches!(&*self.state, State::Broken) {
+            return Err(io::Error::other("the trail cannot be written (test)"));
+        }
         let State::Open(open) = &*self.state else {
             return Ok(());
         };

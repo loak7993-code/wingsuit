@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc};
@@ -21,7 +22,12 @@ pub async fn serve(
     if path.exists() {
         std::fs::remove_file(path)?;
     }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let listener = UnixListener::bind(path)?;
+    // Whatever the umask: only this user may talk to the session.
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     loop {
         let (stream, _) = listener.accept().await?;
         let commands = commands.clone();
@@ -39,6 +45,10 @@ async fn handle(
     commands: mpsc::Sender<Command>,
     updates: broadcast::Receiver<Update>,
 ) -> std::io::Result<()> {
+    if !peer_is_me(&stream) {
+        tracing::warn!("a client of another user tried to reach the control socket; refused");
+        return Ok(());
+    }
     tracing::info!("a control client connected");
     let result = talk(stream, commands, updates).await;
     if let Err(e) = &result {
@@ -98,6 +108,30 @@ async fn talk(
             }
         }
     }
+}
+
+/// True when the process on the other end runs as this user, as the kernel
+/// reports it. A socket file alone is not proof of who connected.
+fn peer_is_me(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = u32::try_from(std::mem::size_of::<libc::ucred>()).unwrap_or(u32::MAX);
+    // SAFETY: ucred is three plain integers and the kernel writes at most its size.
+    let ok = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        ) == 0
+    };
+    // SAFETY: geteuid only reads.
+    ok && cred.uid == unsafe { libc::geteuid() }
 }
 
 /// Sends one command to the session and returns its reply, if any.

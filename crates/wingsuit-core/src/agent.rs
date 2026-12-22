@@ -61,6 +61,9 @@ pub enum StopReason {
     InvalidOutput(String),
     Provider(String),
     Platform(String),
+    /// Nothing more could be written to the audit trail. The task stops
+    /// rather than act unrecorded.
+    Audit(String),
 }
 
 impl StopReason {
@@ -71,6 +74,9 @@ impl StopReason {
     pub fn describe(&self) -> String {
         match self {
             StopReason::Done(s) => format!("done: {s}"),
+            StopReason::Audit(w) => {
+                format!("stopped, the audit trail could not be written: {w}")
+            }
             StopReason::Asked(q) => format!("asked: {q}"),
             StopReason::Stopped => "stopped by the operator".into(),
             StopReason::Denied(w) => format!("denied by policy: {w}"),
@@ -321,6 +327,9 @@ pub struct Agent {
     events: mpsc::Receiver<UserEvent>,
     say_tx: Option<mpsc::Sender<AgentEvent>>,
     settings: AgentSettings,
+    /// Set when a record could not be written. The task then ends before its
+    /// next action: an agent that cannot be audited does not act.
+    audit_failed: Option<String>,
 }
 
 impl Agent {
@@ -341,6 +350,7 @@ impl Agent {
             events,
             say_tx: None,
             settings: AgentSettings::default(),
+            audit_failed: None,
         }
     }
 
@@ -413,9 +423,16 @@ impl Agent {
     }
 
     fn record(&mut self, kind: &str, data: &impl serde::Serialize) {
-        if let Err(e) = self.audit.record(kind, data) {
-            tracing::warn!(error = %e, "audit write failed");
+        if let Err(e) = self.audit.record(kind, data)
+            && self.audit_failed.is_none()
+        {
+            tracing::error!(error = %e, record = kind, "audit write failed; the task stops");
+            self.audit_failed = Some(format!("{kind}: {e}"));
         }
+    }
+
+    fn audit_stopped(&self) -> Option<StopReason> {
+        self.audit_failed.clone().map(StopReason::Audit)
     }
 
     async fn recv(&mut self, run: &mut Run) -> Option<UserEvent> {
@@ -469,12 +486,32 @@ impl Agent {
                 if text.trim().is_empty() {
                     return Ok(());
                 }
+                // A later instruction passes admission too. A voice may steer
+                // a running task; what follows is reviewed and gated as
+                // untrusted, but the words are not turned away.
+                let request = Request {
+                    text: text.trim().to_string(),
+                    source: source.clone(),
+                };
+                let endpoint = self.provider.endpoint();
+                let cloud = endpoint.is_some_and(|e| !crate::provider::is_local_endpoint(e));
+                let host = endpoint.and_then(crate::provider::host_of);
+                if let Err(reason) = self.policy.admit_steer(&request, cloud, host.as_deref()) {
+                    self.record(
+                        "steer_refused",
+                        &serde_json::json!({ "source": source, "reason": reason }),
+                    );
+                    // The words stay out of the conversation; the model only
+                    // learns that something was turned away.
+                    run.note("A later instruction was refused by policy and was not shown to you. Carry on with the operator's request.");
+                    return Ok(());
+                }
                 self.record(
                     "steer",
                     &serde_json::json!({ "text": text.trim(), "source": source }),
                 );
                 run.steering.push(text.trim().to_string());
-                run.source = source.clone();
+                run.source = Source::least_trusted(&run.source, &source);
                 run.conversation.push(ChatMessage::text(
                     Role::User,
                     format!("{}: {}", source.label().to_uppercase(), text.trim()),
@@ -607,6 +644,9 @@ impl Agent {
 
     async fn one_step(&mut self, run: &mut Run) -> Flow {
         if let Err(stop) = self.drain(run).await {
+            return Flow::Finish(stop);
+        }
+        if let Some(stop) = self.audit_stopped() {
             return Flow::Finish(stop);
         }
         if run.budget.steps() == 0 {
@@ -781,7 +821,11 @@ impl Agent {
             heuristics
         };
         let review = match self.model_guard.as_ref() {
-            Some(g) if self.policy.wants_model_guard(&heuristics, &step, step_no) => {
+            Some(g)
+                if self
+                    .policy
+                    .wants_model_guard(&heuristics, &step, step_no, &run.source) =>
+            {
                 guard::merge(heuristics, g.review(&input).await)
             }
             _ => heuristics,
@@ -988,6 +1032,11 @@ impl Agent {
                     }
                 }
                 Verdict::Allow => {}
+            }
+            // The decision could not be recorded: the action does not run.
+            if let Some(stop) = self.audit_stopped() {
+                terminal = Some(stop);
+                break;
             }
 
             let headline = run

@@ -140,14 +140,14 @@ impl Default for AgentSettings {
 }
 
 /// Patterns masked in the audit trail and never shown on the overlay.
-pub const DEFAULT_REDACT_PATTERNS: &[&str] = &[
-    r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*\S+",
-    r"\bsk-[A-Za-z0-9_-]{16,}\b",
-    r"\bAKIA[0-9A-Z]{16}\b",
-    r"\bgh[pousr]_[A-Za-z0-9]{20,}\b",
-    r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b",
-    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b",
-];
+/// What the audit trail blanks out by default: every shape of secret the
+/// built-in rule check knows ([crate::guard::SECRET_PATTERNS]).
+pub fn default_redact_patterns() -> Vec<String> {
+    crate::guard::SECRET_PATTERNS
+        .iter()
+        .map(|(_, pattern)| pattern.to_string())
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -163,10 +163,7 @@ impl Default for PrivacyConfig {
         Self {
             scope: Scope::ActiveWindow,
             mask_other_windows: true,
-            redact_patterns: DEFAULT_REDACT_PATTERNS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            redact_patterns: default_redact_patterns(),
         }
     }
 }
@@ -488,6 +485,16 @@ impl ProviderConfig {
 }
 
 /// Key resolution order: file, environment, command.
+/// Replaces a leading "~" with the home directory.
+fn expand_tilde(arg: &str) -> String {
+    match arg.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{}{}", std::env::var("HOME").unwrap_or_default(), rest)
+        }
+        _ => arg.to_string(),
+    }
+}
+
 fn resolve_api_key(
     from_file: Option<&str>,
     env_name: &str,
@@ -508,8 +515,11 @@ fn resolve_api_key(
         if argv.is_empty() {
             return Err("provider.api_key_cmd is empty".into());
         }
-        let output = Command::new(&argv[0])
-            .args(&argv[1..])
+        // No shell expands "~" here, so it is done by hand.
+        let program = expand_tilde(&argv[0]);
+        let args: Vec<String> = argv[1..].iter().map(|a| expand_tilde(a)).collect();
+        let output = Command::new(&program)
+            .args(&args)
             .output()
             .map_err(|e| format!("could not run api_key_cmd {}: {e}", argv[0]))?;
         if !output.status.success() {
@@ -559,10 +569,12 @@ impl Paths {
     }
 
     pub fn socket_path(&self) -> PathBuf {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("wingsuit.sock")
+        match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+            Some(base) => PathBuf::from(base).join("wingsuit.sock"),
+            // /tmp is world-writable: without a runtime directory the socket
+            // goes into a directory only this user can enter.
+            None => self.state_dir.join("run").join("wingsuit.sock"),
+        }
     }
 }
 
@@ -694,6 +706,32 @@ redact_secrets = true
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_leading_tilde_in_the_key_command_is_expanded_by_hand() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(!home.is_empty(), "the tests need a HOME");
+        assert_eq!(expand_tilde("~/x"), format!("{home}/x"));
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~nobody/file"), "~nobody/file");
+        assert_eq!(expand_tilde("/usr/bin/cat"), "/usr/bin/cat");
+        // The command runs with the tilde expanded: echo prints the path back.
+        let cfg = Config::parse(
+            "[provider]\nkind = \"openai\"\nmodel = \"m\"\nbase_url = \"https://main.example.com/v1\"\napi_key_cmd = [\"echo\", \"~/wingsuit-key\"]\n",
+        )
+        .unwrap();
+        let key = resolve_api_key(
+            None,
+            "WINGSUIT_UNSET_ENV_VAR",
+            cfg.provider.api_key_cmd.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            key.as_deref(),
+            Some(format!("{home}/wingsuit-key").as_str())
+        );
+    }
+
     /// build_guard_provider, without needing its result to be Debug.
     fn guard_for_other_host(cfg: &Config) -> Result<(), String> {
         let main = cfg.build_provider()?;
@@ -797,7 +835,19 @@ api_key_cmd = ["echo", "sk-main-for-main-host"]
     fn redact_rules_compile() {
         assert_eq!(
             Config::default().redact_rules().unwrap().len(),
-            DEFAULT_REDACT_PATTERNS.len()
+            crate::guard::SECRET_PATTERNS.len()
         );
+        // What the rule check catches, the trail blanks out.
+        let rules = Config::default().redact_rules().unwrap();
+        for secret in [
+            "password = hunter2",
+            "sk-abcdefghijklmnopqrstuvwxyz12",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "client_secret=abc123",
+            "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            "4123 4567 8901 2345",
+        ] {
+            assert!(rules.iter().any(|r| r.is_match(secret)), "{secret}");
+        }
     }
 }

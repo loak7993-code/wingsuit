@@ -468,7 +468,9 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let status = ipc::send(&paths.socket_path(), &ipc::Command::Status).await;
             let command = match status {
-                Ok(Some(ipc::Update::Status { .. })) => ipc::Command::Steer { text, source },
+                Ok(Some(ipc::Update::Status { state, .. })) if state != "idle" => {
+                    ipc::Command::Steer { text, source }
+                }
                 _ => ipc::Command::Run { text, source },
             };
             ipc::send(&paths.socket_path(), &command).await?;
@@ -562,6 +564,21 @@ async fn ensure_local_model(cfg: &Config, endpoint: Option<&str>) -> Result<()> 
         cfg.local.startup_seconds,
         log_path.display()
     )
+}
+
+/// Resolves on Ctrl-C or SIGTERM.
+async fn stop_signal() {
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            match terminate.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            }
+        } => {}
+    }
 }
 
 /// Where a local endpoint can be reached, as a socket address.
@@ -834,6 +851,15 @@ async fn run_task(paths: &Paths, desktop: &Desktop, task: String) -> Result<()> 
     let rt = runtime(&cfg, desktop)?;
     let platform = connect(&rt.config, paths, desktop).await?;
     let (tx, rx) = mpsc::channel::<UserEvent>(32);
+    {
+        // Ctrl-C or a termination request stops the task, which releases the
+        // desktop, the overlay and the KWin bridge on the way out.
+        let stop_tx = tx.clone();
+        tokio::spawn(async move {
+            stop_signal().await;
+            let _ = stop_tx.send(UserEvent::Stop).await;
+        });
+    }
     let wants_guard = rt.policy.guard != wingsuit_core::policy::GuardMode::Off;
     let mut agent = Agent::new(
         platform.clone() as Arc<dyn Platform>,
@@ -904,6 +930,14 @@ async fn listen(paths: &Paths, desktop: &Desktop, stdin: bool) -> Result<()> {
     });
     if stdin {
         tokio::spawn(ipc::stdin_commands(cmd_tx.clone()));
+    }
+    {
+        // Ctrl-C or a termination request ends the session the way Quit does.
+        let quit_tx = cmd_tx.clone();
+        tokio::spawn(async move {
+            stop_signal().await;
+            let _ = quit_tx.send(ipc::Command::Quit).await;
+        });
     }
     // The reviewer doubles as the front desk when it runs on this machine.
     let reviewer_is_local = rt

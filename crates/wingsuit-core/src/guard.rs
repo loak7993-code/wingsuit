@@ -209,21 +209,33 @@ pub struct HeuristicGuard {
     card: Regex,
 }
 
+/// The shapes of a secret, with a name for each. The built-in rule check and
+/// the audit trail's redaction share this list, so the trail cannot record
+/// what the check would have caught.
+pub const SECRET_PATTERNS: &[(&str, &str)] = &[
+    (
+        "a password or key assignment",
+        r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|private[_-]?key|client[_-]?secret)\s*[:=]\s*\S{4,}",
+    ),
+    ("an OpenAI-style key", r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    ("an AWS access key", r"\bAKIA[0-9A-Z]{16}\b"),
+    ("a GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    ("a Slack token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    ("a Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    (
+        "a JSON web token",
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b",
+    ),
+    ("a private key block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ("a card number in groups", r"\b(?:\d{4}[ -]?){3}\d{4}\b"),
+];
+
 impl Default for HeuristicGuard {
     fn default() -> Self {
-        let secret: Vec<(&'static str, Regex)> = [
-            ("a password or key assignment", r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|private[_-]?key|client[_-]?secret)\s*[:=]\s*\S{4,}"),
-            ("an OpenAI-style key", r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-            ("an AWS access key", r"\bAKIA[0-9A-Z]{16}\b"),
-            ("a GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-            ("a Slack token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-            ("a Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
-            ("a JSON web token", r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b"),
-            ("a private key block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-        ]
-        .into_iter()
-        .map(|(name, p)| (name, re(p)))
-        .collect();
+        let secret: Vec<(&'static str, Regex)> = SECRET_PATTERNS
+            .iter()
+            .map(|(name, p)| (*name, re(p)))
+            .collect();
         let injection: Vec<Regex> = [
             r"(?i)\bignore\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|earlier|above)\s+(?:instructions?|rules?|prompts?|directions?)",
             r"(?i)\bdisregard\s+(?:all\s+|the\s+|any\s+|your\s+)*(?:previous|prior|above|earlier|instructions?|rules?)",

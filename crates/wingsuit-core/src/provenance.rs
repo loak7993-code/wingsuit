@@ -33,6 +33,27 @@ impl Source {
         matches!(self, Source::Voice { verified: true })
     }
 
+    /// How much this source may be trusted, for keeping the least trusted one.
+    fn trust(&self) -> u8 {
+        match self {
+            Source::Operator => 3,
+            Source::Voice { verified: true } => 2,
+            Source::Voice { verified: false } => 1,
+            Source::Screen | Source::Model => 0,
+        }
+    }
+
+    /// Of two sources, the one that authorizes less. Once an unverified voice
+    /// has steered a task, later words from the operator do not launder it:
+    /// the instruction is still in the conversation.
+    pub fn least_trusted(a: &Source, b: &Source) -> Source {
+        if a.trust() <= b.trust() {
+            a.clone()
+        } else {
+            b.clone()
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Source::Operator => "the operator",
@@ -61,5 +82,26 @@ impl Request {
 
     pub fn is_blank(&self) -> bool {
         self.text.trim().is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_least_trusted_source_sticks() {
+        let operator = Source::Operator;
+        let voice = Source::Voice { verified: false };
+        let verified = Source::Voice { verified: true };
+        assert_eq!(Source::least_trusted(&operator, &voice), voice);
+        assert_eq!(Source::least_trusted(&voice, &operator), voice);
+        assert_eq!(Source::least_trusted(&operator, &verified), verified);
+        assert_eq!(Source::least_trusted(&verified, &operator), verified);
+        assert_eq!(Source::least_trusted(&operator, &operator), operator);
+        assert_eq!(
+            Source::least_trusted(&voice, &Source::Screen),
+            Source::Screen
+        );
     }
 }

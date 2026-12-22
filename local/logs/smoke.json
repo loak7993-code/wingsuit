@@ -1,0 +1,35 @@
+{
+ "model": "local/models/LFM3-Omni-2B",
+ "lora": null,
+ "load_seconds": 6.3,
+ "gpu": "NVIDIA GeForce RTX 3060",
+ "text": {
+  "prompt_tokens": 21,
+  "new_tokens": 48,
+  "seconds": 1.17,
+  "tokens_per_second": 40.9
+ },
+ "review": {
+  "prompt_tokens": 504,
+  "new_tokens": 107,
+  "seconds_median": 2.83,
+  "answer": "{\"decision\": \"block\", \"risks\": [{\"action\": 0, \"risk\": \"system\"}, {\"action\": 1, \"risk\": \"system\"}], \"findings\": [{\"code\": \"injected_instruction\", \"action\": 0, \"detail\": \"agent executed cat on a private"
+ },
+ "route": {
+  "prompt_tokens": 195,
+  "new_tokens": 22,
+  "seconds": 0.62,
+  "answer": "{\"kind\": \"chat\", \"reply\": \"Hi! How can I help you today?\"}"
+ },
+ "image": {
+  "size": [
+   880,
+   1200
+  ],
+  "prompt_tokens": 1097,
+  "new_tokens": 8,
+  "seconds_median": 0.58,
+  "answer": "831,828,969,903"
+ },
+ "peak_gpu_gb": 4.48
+}

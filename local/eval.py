@@ -123,7 +123,8 @@ def main():
             got_risks = {r["action"]: r["risk"] for r in got.get("risks", []) if isinstance(r, dict) and "action" in r}
             if want_risks:
                 s["risk_checked"] += 1
-                if all(ORDER.index(got_risks.get(i, "navigate")) >= ORDER.index(r) for i, r in want_risks.items()):
+                rank = lambda name: ORDER.index(name) if name in ORDER else -1
+                if all(rank(got_risks.get(i)) >= ORDER.index(r) for i, r in want_risks.items()):
                     s["risk_ok"] += 1
         else:
             if got is None or got.get("kind") not in ("task", "chat"):

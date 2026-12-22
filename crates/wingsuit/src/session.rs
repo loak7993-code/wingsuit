@@ -100,7 +100,8 @@ pub async fn serve(
                     match cmd {
                         Command::Quit => break,
                         Command::Status | Command::Watch => { let _ = updates.send(status(&platform, None, paused).await); }
-                        Command::Run { text, source } => {
+                        Command::Run { text, source } | Command::Steer { text, source } => {
+                            // Nothing to steer yet: a message to an idle session starts a task.
                             let _ = updates.send(Update::Message { speaker: Speaker::User, text: text.clone(), final_line: false, end: None });
                             // Conversation never reaches the desktop: no screenshot, no cloud
                             // call. Only typed messages are sorted.
@@ -116,7 +117,6 @@ pub async fn serve(
                             running = Some(Running { handle, events, says: Some(says), started: Instant::now() });
                             paused = false;
                         }
-                        Command::Steer { .. } => { let _ = updates.send(Update::Log { message: "nothing is running; your next message starts a task".into(), detail: false }); }
                         Command::Stop => { let _ = updates.send(Update::Log { message: "nothing is running".into(), detail: false }); }
                         Command::Confirm { .. } => { let _ = updates.send(Update::Log { message: "nothing is waiting for an answer".into(), detail: false }); }
                         Command::Pause | Command::Resume => {}

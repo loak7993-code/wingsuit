@@ -7,3 +7,5 @@ local/models/
 local/data/
 local/runs/
 local/hf-cache/
+local/llama.cpp/
+local/Vulkan-Headers/

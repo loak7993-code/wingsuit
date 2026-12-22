@@ -2,6 +2,7 @@
 """Latency of the Z.ai endpoint for one agent step, by model and thinking mode."""
 import base64
 import json
+import os
 import statistics
 import sys
 import time

@@ -2,6 +2,7 @@
 """Probe: which request field really switches GLM reasoning off, and what the image costs."""
 import base64
 import json
+import os
 import sys
 import time
 import urllib.request

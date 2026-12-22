@@ -247,14 +247,25 @@ impl LinuxPlatform {
         ))
     }
 
-    fn map_window(&self, w: &kwin::KWinWindow, frame: &Frame) -> WindowInfo {
+    /// A window's place in the logical coordinates of the captured output.
+    /// The agent scales this to pixels itself, once.
+    fn logical_rect(&self, w: &kwin::KWinWindow) -> Rect {
+        Rect::new(w.x - self.stream_pos.0, w.y - self.stream_pos.1, w.w, w.h)
+    }
+
+    /// The same place in capture pixels, for masking.
+    fn capture_rect(&self, r: &Rect, frame: &Frame) -> Rect {
         let (sx, sy) = self.scale(frame);
-        let rect = Rect::new(
-            ((w.x - self.stream_pos.0) as f64 * sx).round() as i32,
-            ((w.y - self.stream_pos.1) as f64 * sy).round() as i32,
-            (w.w as f64 * sx).round() as i32,
-            (w.h as f64 * sy).round() as i32,
-        );
+        Rect::new(
+            (r.x as f64 * sx).round() as i32,
+            (r.y as f64 * sy).round() as i32,
+            (r.w as f64 * sx).round() as i32,
+            (r.h as f64 * sy).round() as i32,
+        )
+    }
+
+    fn map_window(&self, w: &kwin::KWinWindow, _frame: &Frame) -> WindowInfo {
+        let rect = self.logical_rect(w);
         WindowInfo {
             app_id: Some(w.cls.clone()),
             class: Some(w.cls.clone()),
@@ -459,17 +470,32 @@ impl Platform for LinuxPlatform {
         let frame = self.frame_now()?;
         let s = state.lock().unwrap_or_else(|e| e.into_inner());
         let bounds = Rect::new(0, 0, frame.width as i32, frame.height as i32);
-        let focused = s.focused().map(|w| w.id.as_str());
-        Ok(s.windows
-            .iter()
-            .filter(|w| !w.minimized)
-            .filter(|w| match focused {
-                // Everything but the window the agent looks at covers something, ours included.
-                Some(id) => w.id != id,
+        let focused = s
+            .focused()
+            .map(|w| (w.id.as_str(), w.z, self.logical_rect(w)));
+        let mut rects = Vec::new();
+        for w in s.windows.iter().filter(|w| !w.minimized) {
+            let rect = self.logical_rect(w);
+            let (above, look_at) = match &focused {
+                Some((id, z, look_at)) if w.id != *id => {
+                    // A window below the one the agent looks at is hidden by it
+                    // wherever they overlap; only what sticks out stays visible.
+                    let above = w.z < 0 || *z < 0 || w.z > *z;
+                    (above, Some(*look_at))
+                }
+                Some(_) => continue,
                 // Nothing to look at in particular: hide only our own windows.
-                None => kwin::is_ours(w),
-            })
-            .map(|w| self.map_window(w, &frame).geometry.unwrap_or_default())
+                None => (kwin::is_ours(w), None),
+            };
+            if above {
+                rects.push(rect);
+            } else if let Some(look_at) = look_at {
+                rects.extend(rect.minus(&look_at));
+            }
+        }
+        Ok(rects
+            .iter()
+            .map(|r| self.capture_rect(r, &frame))
             .map(|r| r.intersection(&bounds))
             .filter(|r| !r.is_empty())
             .collect())

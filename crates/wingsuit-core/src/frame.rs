@@ -75,6 +75,39 @@ impl Rect {
         Rect::new(x, y, (r - x).max(0), (b - y).max(0))
     }
 
+    /// The parts of this rect that `other` does not cover: what stays visible
+    /// of a window when another one lies over it. At most four rects.
+    pub fn minus(&self, other: &Rect) -> Vec<Rect> {
+        let over = self.intersection(other);
+        if over.is_empty() {
+            return vec![*self];
+        }
+        let mut parts = Vec::with_capacity(4);
+        if over.y > self.y {
+            parts.push(Rect::new(self.x, self.y, self.w, over.y - self.y));
+        }
+        if over.bottom() < self.bottom() {
+            parts.push(Rect::new(
+                self.x,
+                over.bottom(),
+                self.w,
+                self.bottom() - over.bottom(),
+            ));
+        }
+        if over.x > self.x {
+            parts.push(Rect::new(self.x, over.y, over.x - self.x, over.h));
+        }
+        if over.right() < self.right() {
+            parts.push(Rect::new(
+                over.right(),
+                over.y,
+                self.right() - over.right(),
+                over.h,
+            ));
+        }
+        parts
+    }
+
     pub fn scaled(&self, factor: f64) -> Rect {
         let f = |v: i64| (v as f64 * factor).round() as i32;
         Rect::new(
@@ -98,7 +131,8 @@ pub struct WindowInfo {
     pub class: Option<String>,
     pub title: Option<String>,
     pub pid: Option<u32>,
-    /// Frame geometry in logical screen coordinates, when the platform knows it.
+    /// Geometry in the logical coordinates of the captured output, counted
+    /// from its top-left corner, when the platform knows it.
     pub geometry: Option<Rect>,
 }
 
@@ -257,6 +291,21 @@ impl Frame {
         order: PackOrder,
         seq: u64,
     ) -> Result<Self, FrameSizeError> {
+        // A buffer too short for its rows would be read past its end.
+        let row = if stride == 0 {
+            width as usize * 4
+        } else {
+            stride
+        };
+        let needed = row * (height as usize).saturating_sub(1) + width as usize * 4;
+        if row < width as usize * 4 || src.len() < needed {
+            return Err(FrameSizeError {
+                width,
+                height,
+                expected: needed,
+                found: src.len(),
+            });
+        }
         let mut out = vec![0u8; width as usize * height as usize * 4];
         match order {
             PackOrder::Rgba => copy_strided(width, height, src, stride, &mut out, |px| {
@@ -302,9 +351,14 @@ impl Frame {
         self.masks.push(r);
     }
 
+    /// The part of the frame inside `r`. A rect that lies outside the frame
+    /// yields the whole frame rather than a panic or a stray row.
     pub fn crop(&self, r: Rect) -> Frame {
         let r = r.intersection(&Rect::new(0, 0, self.width as i32, self.height as i32));
-        let (w, h) = (r.w.max(1) as u32, r.h.max(1) as u32);
+        if r.is_empty() {
+            return self.clone();
+        }
+        let (w, h) = (r.w as u32, r.h as u32);
         let mut out = vec![0u8; w as usize * h as usize * 4];
         let sw = self.width as usize;
         for y in 0..h as usize {
@@ -477,5 +531,50 @@ fn copy_strided(
             let d = dst + x * 4;
             out[d..d + 4].copy_from_slice(&px);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rgba(w: u32, h: u32) -> Frame {
+        Frame::new(w, h, vec![7; (w * h * 4) as usize], 1).unwrap()
+    }
+
+    #[test]
+    fn a_rect_outside_the_frame_leaves_it_whole() {
+        let frame = rgba(8, 6);
+        for stray in [
+            Rect::new(100, 100, 4, 4),
+            Rect::new(-50, 2, 4, 4),
+            Rect::new(2, -50, 4, 4),
+            Rect::new(2, 2, 0, 0),
+        ] {
+            let out = frame.crop(stray);
+            assert_eq!((out.width, out.height), (8, 6), "{stray:?}");
+        }
+        let out = frame.crop(Rect::new(2, 1, 20, 3));
+        assert_eq!((out.width, out.height), (6, 3));
+    }
+
+    #[test]
+    fn short_or_narrow_buffers_are_refused_not_read() {
+        assert!(Frame::from_packed(4, 4, &[0; 63], 16, PackOrder::Rgba, 1).is_err());
+        assert!(Frame::from_packed(4, 4, &[0; 64], 12, PackOrder::Rgba, 1).is_err());
+        let ok = Frame::from_packed(4, 4, &[0; 64], 16, PackOrder::Rgba, 1).unwrap();
+        assert_eq!((ok.width, ok.height), (4, 4));
+    }
+
+    #[test]
+    fn minus_keeps_what_the_other_rect_does_not_cover() {
+        let window = Rect::new(0, 0, 10, 10);
+        assert_eq!(window.minus(&Rect::new(20, 20, 5, 5)), vec![window]);
+        assert_eq!(window.minus(&window), Vec::<Rect>::new());
+        let parts = window.minus(&Rect::new(3, 3, 4, 4));
+        let area: i32 = parts.iter().map(|r| r.w * r.h).sum();
+        assert_eq!(area, 100 - 16);
+        assert_eq!(parts.len(), 4);
+        assert_eq!(window.minus(&Rect::new(5, 5, 10, 10)).len(), 2);
     }
 }

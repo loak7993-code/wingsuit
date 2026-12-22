@@ -58,6 +58,13 @@ pub struct KWinWindow {
     pub normal: bool,
     #[serde(default, deserialize_with = "process_id")]
     pub pid: u32,
+    /// Place in the stacking order, bottom first. -1 when KWin did not say.
+    #[serde(default = "unknown_order")]
+    pub z: i32,
+}
+
+fn unknown_order() -> i32 {
+    -1
 }
 
 /// Windows that belong to wingsuit itself: the chat window, the bubble.
@@ -183,6 +190,8 @@ function wingsuitList() {
     try {
         var out = [];
         var list = workspace.windowList ? workspace.windowList() : workspace.clientList();
+        var wingsuitOrder = null;
+        try { wingsuitOrder = workspace.stackingOrder; } catch (e) {}
         for (var i = 0; i < list.length; i++) {
             var w = list[i];
             if (!(w.normalWindow || w.dialog || w.utility)) { continue; }
@@ -195,7 +204,8 @@ function wingsuitList() {
                 active: w.active,
                 minimized: w.minimized,
                 normal: w.normalWindow,
-                pid: w.pid
+                pid: w.pid,
+                z: wingsuitOrder ? wingsuitOrder.indexOf(w) : -1
             });
         }
         callDBus(WINGSUIT_BUS, WINGSUIT_PATH, WINGSUIT_IFACE, "windows", JSON.stringify(out));
@@ -211,6 +221,8 @@ function wingsuitWatch(w) {
     try {
         w.__wingsuitWatched = true;
         if (w.frameGeometryChanged) { w.frameGeometryChanged.connect(wingsuitList); }
+        // A tab that opens a password manager changes the caption, nothing else.
+        if (w.captionChanged) { w.captionChanged.connect(wingsuitList); }
     } catch (e) {
         wingsuitLog("watch failed: " + e);
     }
@@ -474,6 +486,8 @@ mod tests {
         );
         assert!(bridge_script().contains("callDBus"));
         assert!(bridge_script().contains("windowActivated"));
+        assert!(bridge_script().contains("captionChanged"));
+        assert!(bridge_script().contains("stackingOrder"));
         assert!(refresh_script().contains("wingsuitList"));
     }
 }

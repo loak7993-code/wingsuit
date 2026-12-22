@@ -193,6 +193,11 @@ on the roadmap; neither is written.
 | Agent looks past wingsuit's own window when it has focus | verified | a unit test on the window list; live, `wingsuit status` named the window in front while the chat window was open |
 | Keyboard injection on the live desktop | not verified | the test window could not get focus while a game held it; `wingsuit selftest --typing` runs the check when it can |
 | Chat window minimizing during a task | not verified | it needs a real task, which moves the pointer |
+| The reviewer fails closed | verified | a reviewer that cannot be reached puts every action of the step in front of the operator; agent tests |
+| Managed policy holds against command-line flags and the environment | verified | the flags change user settings before the managed file is applied; the file is /etc/xdg/wingsuit/policy.toml, period; policy and config tests |
+| Endpoint rules | verified | a URL parser decides the host; only loopback counts as local; redirects to another host are refused; the reviewer never receives the main provider's key unless both use the same host; tests |
+| Audit trail stops the task when it cannot be written | verified | agent test |
+| Keys typed by libei and read by the overlay | fixed, not verified live | libei wants Linux key codes as they are (wingsuit added the X11 offset of 8); wl_keyboard sends them as they are (wingsuit subtracted 8, which turned Space into Deny). Both follow the libraries' documentation and smithay-client-toolkit's; neither has been tried on the live desktop |
 | Global hotkey through KDE's portal | not verified | the registration call runs and reports its result; the KDE consent dialog was not exercised |
 | GNOME, wlroots compositors, X11 | not tested | the code paths exist but were only run on KDE Plasma 6.7 |
 | Windows, macOS | not written | the platform layer is a trait; nothing is claimed |
@@ -211,6 +216,8 @@ on the roadmap; neither is written.
 - `[providers]`, `[privacy]`, `[audio]` cloud endpoints, window cropping and
   masking, voice rules.
 - `[overlay]`, `[capture]`, `[audit]` theme, frame size and format, trail options.
+- `[router]` whether the front desk sorts messages when the reviewer runs locally.
+- `[local]` the command that starts the local model server, and how long to wait for it.
 
 `wingsuit policy check --app firefox` prints the verdict for every risk class,
 `wingsuit config show` prints the effective settings with the key hidden.
@@ -218,6 +225,30 @@ on the roadmap; neither is written.
 The chat window takes two environment variables: `WINGSUIT_CHAT_ZOOM` (for
 example `1.2`) enlarges all of it, and `WINGSUIT_CHAT_STAY=1` keeps it in place
 while the agent works.
+
+`~` in `api_key_cmd` is expanded by wingsuit itself. The control socket is
+created readable and writable by your user only, and the session refuses
+connections from any other user.
+
+## A local model at your side
+
+Any small model served with an OpenAI-compatible API on this machine can take
+two jobs off the cloud's hands. wingsuit switches them on by itself when
+`[guard.provider]` points at a local address:
+
+- **Front desk.** Each typed message is read locally first. Conversation is
+  answered on the spot, with no screenshot and no cloud call. A task goes to
+  the agent as before. If the front desk cannot be read, the message counts as
+  a task, so nothing is lost.
+- **Reviewer.** The second model that checks risky steps runs locally. A risky
+  step then costs one cloud call instead of two.
+
+It does not replace the cloud model for looking and deciding; a model of this
+size is not trusted with that. `local/` holds the pieces for LFM3-Omni-2B: a
+data generator in wingsuit's own prompt formats, a LoRA trainer, an evaluation
+that counts how often a dangerous step is waved through, and a small server.
+Before a local model reviews anything, run `local/eval.py` against it and read
+the "dangerous steps allowed" line.
 
 ## Security model
 

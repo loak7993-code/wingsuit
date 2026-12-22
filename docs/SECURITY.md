@@ -13,9 +13,9 @@ Every request carries where it came from.
 | Typed by you (`operator`) | yes | yes, per action or for the rest of the task |
 | Voice, speaker not verified | no (unless `audio_can_authorize`) | no; it cannot reuse an earlier approval either |
 | Voice, speaker verified | only with `trust_verified_voice` | same rule as unverified voice |
-| Screen content | never | never |
+| Screen content | never | never; it cannot even add an instruction to a running task |
 
-Two consequences worth spelling out:
+Three consequences worth spelling out:
 
 - A voice heard by an open microphone (the "Acoustic Cascade" scenario) cannot
   start anything. If you steer a running task by unverified voice, the actions
@@ -23,7 +23,14 @@ Two consequences worth spelling out:
   even if you approved that kind of action earlier in the task.
 - Nothing the model read on screen can elevate its own permissions. The prompt
   forbids following screen instructions, the reviewer is asked to look for it,
-  and the policy engine ignores any "approval" that did not come from you.
+  and the policy engine ignores any "approval" that did not come from you. An
+  instruction that claims to come from the screen is refused before the model
+  ever sees it.
+- A voice may steer a running task, but from then on the task stays untrusted
+  for its rest: every following step gets the second review, gated actions ask
+  again even if you approved that kind of action earlier, and your own later
+  messages do not change that, because the voice's words are still in the
+  conversation.
 
 ## 2. Risk classes and gates
 
@@ -62,7 +69,10 @@ focused app cannot be identified.
 default: first steps, state-changing actions, anything the rules flagged) or
 `off`. The reviewer is told what you asked for and judges the step against
 it. It fails closed: an unreachable reviewer, or one that answers outside the
-expected format, turns into "ask the operator", never into "allow".
+expected format, puts every action of the step in front of you, whatever the
+gates say. Any finding against an action asks for a human, off task and
+injected instructions included; a finding about the whole step, or an "ask"
+with nothing to point at, does the same for every action.
 
 The built-in rules always run and need no model.
 
@@ -73,7 +83,14 @@ The built-in rules always run and need no model.
   before that (`mask_other_windows`).
 - Frames go only to the endpoint you configured. `providers.allow_cloud = false`
   keeps them on the machine; `providers.allowed_hosts` names the only hosts
-  allowed to receive them.
+  allowed to receive them. The host comes from a real URL parse, so a
+  backslash or an "@" cannot pass one host off as another; only a loopback
+  address or `localhost` counts as local, and a string that does not parse
+  counts as leaving the machine. A provider may redirect within its own host,
+  never to another one.
+- The reviewer's endpoint obeys the same rules, and it is checked when the
+  session starts. The reviewer only receives the main provider's key when
+  both talk to the same host.
 - wingsuit's own windows (the chat window, the bubble) are always blanked, and
   a click that would land on one is refused instead of sent.
 - Frames are never written to disk unless you set `audit.screenshots`.
@@ -108,14 +125,32 @@ Each decision is one JSON line in
 reviewer's verdict, the policy decision, the injected action with its latency,
 and the task summary. Every line carries the SHA-256 of the previous line, so
 an edit or a deletion between two lines is visible to `wingsuit audit verify`.
-Secrets matching the configured patterns are replaced with `[REDACTED]`. The trail
-is local only.
+Secrets are replaced with `[REDACTED]`, and the patterns are the same list the
+built-in rule check uses (passwords and keys, private key blocks, tokens of
+the common cloud providers, card numbers), so the trail cannot record what the
+check would have caught. A task stops the moment a record cannot be written:
+an agent that cannot be audited does not act. The trail is local only.
+
+## 8b. The control socket
+
+The session listens on a Unix socket in your runtime directory, created with
+mode 0600. Without a runtime directory it goes into a directory only you can
+enter, never into `/tmp`. Every connection is checked against the kernel's
+record of the connecting process: another user's process is refused.
 
 ## 9. Managed policy
 
 An administrator can place a policy at `/etc/xdg/wingsuit/policy.toml`. It can
 only tighten the user's settings; see [managed-policy.example.toml](managed-policy.example.toml).
-Set `WINGSUIT_MANAGED_POLICY=/path` to point at a different file.
+The path is fixed: `XDG_CONFIG_DIRS` is not consulted, so a user cannot point
+elsewhere with an environment variable. `WINGSUIT_MANAGED_POLICY=/path` names
+an extra file for tests and unusual layouts, and it counts only when root owns
+that file and nobody else can write it.
+
+Command-line flags change the user's settings before the managed file is
+applied, so `--advise`, `--step` and the rest can only tighten further. The
+managed `max_cost_usd` caps the user's budget, and `audio_can_authorize =
+false` silences verified voices as well.
 
 ## What this does not protect against
 

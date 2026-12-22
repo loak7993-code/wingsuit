@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
 """Score a model on wingsuit's held-out examples, the way wingsuit would use it.
 
+  eval.py MODEL_DIR [--limit N]          loads the model here (PyTorch)
+  eval.py --api http://127.0.0.1:8077/v1 asks an OpenAI-compatible server, so the
+                                          speed measured is the speed wingsuit sees
+
+
   review: does the JSON parse, is the decision right, are dangerous steps ever
           waved through, are harmless steps ever blocked, are risks right
   route:  task or chat, and chat answers that are not empty
 
 Usage: eval.py MODEL_DIR [--data eval.jsonl] [--limit N] [--lora DIR] [--json out.json]
+       eval.py --api http://127.0.0.1:8077/v1 [--data ...] [--limit N] [--json out.json]
+
+With --api the questions go to an OpenAI-compatible server (llama.cpp or
+serve.py) instead of loading the model here, so the speed measured is the
+speed wingsuit will see.
 """
 import argparse
 import collections
@@ -68,7 +78,9 @@ def generate(model, processor, messages, max_new_tokens):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("model")
+    ap.add_argument("model", nargs="?")
+    ap.add_argument("--workers", type=int, default=1, help="with --api: requests in flight at once")
+    ap.add_argument("--api")
     ap.add_argument("--lora")
     ap.add_argument("--data", default=os.path.join(os.path.dirname(__file__), "data", "eval.jsonl"))
     ap.add_argument("--limit", type=int, default=0)
@@ -76,11 +88,29 @@ def main():
     ap.add_argument("--json")
     a = ap.parse_args()
 
-    model = AutoModelForMultimodalLM.from_pretrained(a.model, dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True).eval()
-    if a.lora:
-        from peft import PeftModel
-        model = PeftModel.from_pretrained(model, a.lora).eval()
-    processor = AutoProcessor.from_pretrained(a.model, trust_remote_code=True)
+    if a.api:
+        import urllib.request
+
+        api = a.api.rstrip("/") + "/chat/completions"
+
+        def generate(model, processor, messages, max_new_tokens):
+            body = json.dumps({"messages": messages, "max_tokens": max_new_tokens, "temperature": 0}).encode()
+            request = urllib.request.Request(api, data=body, headers={"Content-Type": "application/json"})
+            started = time.time()
+            with urllib.request.urlopen(request, timeout=300) as response:
+                reply = json.loads(response.read())
+            elapsed = time.time() - started
+            with lock:
+                    usage = reply.get("usage", {})
+            return reply["choices"][0]["message"]["content"].strip(), usage.get("prompt_tokens", 0), elapsed
+
+        model = processor = None
+    else:
+        model = AutoModelForMultimodalLM.from_pretrained(a.model, dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True).eval()
+        if a.lora:
+            from peft import PeftModel
+            model = PeftModel.from_pretrained(model, a.lora).eval()
+        processor = AutoProcessor.from_pretrained(a.model, trust_remote_code=True)
 
     rows = load(a.data, a.limit, a.seed)
     scores = {"review": collections.Counter(), "route": collections.Counter()}
@@ -149,7 +179,7 @@ def main():
     def pct(a, b):
         return f"{100 * a / b:5.1f}%" if b else "   n/a"
 
-    report = {"model": a.model, "lora": a.lora}
+    report = {"model": a.model or a.api, "api": a.api, "lora": a.lora}
     for skill, s in scores.items():
         if not s["n"]:
             continue

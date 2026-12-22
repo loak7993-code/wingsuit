@@ -53,6 +53,22 @@ encoded and sent again.
 The turn loop keeps its own capture path, built on the same two functions
 (`mask`, then `cut`), so both loops mask by the same code.
 
+### The platform
+
+`wingsuit-platform` needed little for this. The PipeWire stream was already
+continuous and already fed a shared latest-frame buffer; the pump reads that
+buffer through the same `frame_after` the turn loop used. Two things changed:
+
+- The KWin bridge script runs a 50 ms timer and pushes the cursor position
+  over the session bus. `pointer_position()` serves that from memory (1.6
+  microseconds in the nested harness; the one-shot script it replaces took
+  120 ms or more), so the executor can check who has the pointer before every
+  action without paying a script round trip each time. A KWin without
+  `QTimer` in its script engine logs it and keeps the one-shot path.
+- A drag is injected in parts (`perform_cancellable`): move, press, eight
+  steps, release, with the cancel flag read before each step. A cancelled
+  drag goes back to where it began and releases there.
+
 ### Planning: the plan is the step
 
 The planner answers with the same JSON as before: a thought and a list of
@@ -160,7 +176,10 @@ not a live desktop.
 
 ## Not verified
 
-The stream loop has not run on a live Plasma session: the pump against real
-PipeWire frames, the cursor feed, the split drag over libei and the real click
-cadence are covered by the fake platform, by unit tests and by the nested KWin
-harness only. The README's status table says so per row.
+The stream loop has not run on a live Plasma session. Verified without the
+desktop: the ring, the pump, the grounder, the executor and every flush reason
+on the fake platform (unit and integration tests), and the cursor feed and
+the bridge on a real compositor (`dev/nested-kwin.sh`, KWin 6.7, virtual
+output). Not verified anywhere real: the pump against PipeWire frames, the
+split drag over libei, and the click cadence on a live desktop. The README's
+status table says so per row.

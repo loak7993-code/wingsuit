@@ -1,11 +1,14 @@
 //! KDE bridge. KWin 6 exposes no Wayland protocol for window lists, so
 //! wingsuit loads a small script into the compositor (the route kdotool takes)
 //! that reports windows, focus and the cursor position over the session bus.
+//! The cursor is pushed several times a second by a timer inside the script,
+//! so the agent reads it from memory; a KWin without that timer still answers
+//! a one-shot script.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use zbus::object_server::InterfaceRef;
@@ -72,10 +75,17 @@ pub fn is_ours(window: &KWinWindow) -> bool {
     window.cls.starts_with("wingsuit")
 }
 
+/// A cursor position older than this is asked for again rather than trusted.
+pub const CURSOR_FRESH: Duration = Duration::from_millis(150);
+/// How often the bridge script pushes the cursor position, in milliseconds.
+pub const CURSOR_POLL_MS: u32 = 50;
+
 #[derive(Debug, Default)]
 pub struct KWinState {
     pub windows: Vec<KWinWindow>,
     pub cursor: Option<(f64, f64)>,
+    /// When the last cursor position arrived, from the feed or a one-shot script.
+    pub cursor_at: Option<Instant>,
     pub updated: Option<Instant>,
     /// The last active window that was not ours. Our chat window takes focus
     /// whenever the operator types into it; the agent keeps looking at the
@@ -84,6 +94,12 @@ pub struct KWinState {
 }
 
 impl KWinState {
+    /// The cursor position when it is recent enough to trust, without asking KWin.
+    pub fn fresh_cursor(&self) -> Option<(f64, f64)> {
+        let fresh = self.cursor_at?.elapsed() < CURSOR_FRESH;
+        fresh.then_some(self.cursor).flatten()
+    }
+
     /// The window KWin says is active.
     pub fn active(&self) -> Option<&KWinWindow> {
         self.windows.iter().find(|w| w.active)
@@ -168,7 +184,9 @@ impl Bridge {
             parts.next().map(str::parse::<f64>),
             parts.next().map(str::parse::<f64>),
         ) {
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).cursor = Some((x, y));
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.cursor = Some((x, y));
+            state.cursor_at = Some(Instant::now());
         }
     }
 
@@ -228,8 +246,28 @@ function wingsuitWatch(w) {
     }
 }
 
+// The cursor position, pushed several times a second: the agent reads it from
+// memory, and a one-shot script is only needed on a KWin without QTimer.
+function wingsuitWatchCursor() {
+    try {
+        var timer = new QTimer();
+        timer.interval = __POLL__;
+        timer.timeout.connect(function() {
+            try {
+                var c = workspace.cursorPos;
+                callDBus(WINGSUIT_BUS, WINGSUIT_PATH, WINGSUIT_IFACE, "cursor", c.x + "," + c.y);
+            } catch (e) { wingsuitLog("cursor poll failed: " + e); }
+        });
+        timer.start();
+        wingsuitLog("cursor feed every " + __POLL__ + " ms");
+    } catch (e) {
+        wingsuitLog("no cursor feed on this KWin (" + e + "); the cursor is read with a one-shot script");
+    }
+}
+
 try {
     wingsuitList();
+    wingsuitWatchCursor();
     workspace.windowActivated.connect(wingsuitList);
     workspace.windowAdded.connect(function(w) { wingsuitWatch(w); wingsuitList(); });
     workspace.windowRemoved.connect(wingsuitList);
@@ -248,6 +286,7 @@ pub fn bridge_script() -> String {
     format!(
         "// wingsuit bridge: reports window state to the wingsuit agent over the session bus.\n{LIST_JS}{BRIDGE_TAIL}"
     )
+    .replace("__POLL__", &CURSOR_POLL_MS.to_string())
 }
 
 /// A one-shot script that reports the window list once.
@@ -378,8 +417,17 @@ impl KWinBridge {
         self.oneshot(&refresh_script()).await
     }
 
-    /// The pointer position in logical screen pixels.
+    /// The pointer position in logical screen pixels: from the script's feed
+    /// when that is fresh, else from a one-shot script.
     pub async fn cursor(&self) -> Result<(f64, f64), KwinError> {
+        if let Some(c) = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fresh_cursor()
+        {
+            return Ok(c);
+        }
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.cursor = None;
@@ -489,5 +537,27 @@ mod tests {
         assert!(bridge_script().contains("captionChanged"));
         assert!(bridge_script().contains("stackingOrder"));
         assert!(refresh_script().contains("wingsuitList"));
+    }
+
+    #[test]
+    fn the_bridge_pushes_the_cursor_from_a_timer_and_names_its_interval() {
+        let script = bridge_script();
+        assert!(script.contains("new QTimer()"));
+        assert!(script.contains(&format!("timer.interval = {CURSOR_POLL_MS};")));
+        assert!(script.contains("\"cursor\""));
+        assert!(script.contains("no cursor feed on this KWin"));
+        assert!(!script.contains("__POLL__"), "every placeholder is filled");
+        // A fresh reading is served from memory; an old one is not.
+        let state = KWinState {
+            cursor: Some((3.0, 4.0)),
+            cursor_at: Some(Instant::now()),
+            ..KWinState::default()
+        };
+        assert_eq!(state.fresh_cursor(), Some((3.0, 4.0)));
+        let old = KWinState {
+            cursor_at: Some(Instant::now() - CURSOR_FRESH - Duration::from_millis(1)),
+            ..state
+        };
+        assert_eq!(old.fresh_cursor(), None);
     }
 }

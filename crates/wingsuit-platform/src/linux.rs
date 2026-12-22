@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use wingsuit_core::action::{Action, MouseButton, ZoomDirection};
 use wingsuit_core::config::CaptureSource;
 use wingsuit_core::frame::{Frame, Point, Rect, ViewGeom, WindowInfo};
-use wingsuit_core::platform::{Caps, Platform, PlatformError};
+use wingsuit_core::platform::{CancelFlag, Caps, Outcome, Platform, PlatformError};
 use wingsuit_core::ui::{ConfirmCard, ConfirmOption, OverlayPrefs, OverlayView};
 
 use crate::eis::EisInput;
@@ -46,6 +46,16 @@ pub struct LinuxOptions {
     /// libei takes the codes of linux/input-event-codes.h as they are, so this
     /// is 0. It exists only for a compositor that turns out to differ.
     pub key_base: u32,
+}
+
+/// The eight intermediate points of a drag from `from` to `to`, end included.
+fn drag_steps(from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
+    (1..=8)
+        .map(|i| {
+            let t = i as f64 / 8.0;
+            (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)
+        })
+        .collect()
 }
 
 /// The desktop as far as the agent loop is concerned.
@@ -311,6 +321,59 @@ impl LinuxPlatform {
         self.eis.button(button, false).map_err(|e| self.eis_err(e))
     }
 
+    /// A drag in parts: move, press, eight steps, release. Without a flag the
+    /// parts simply follow each other; with one, every part after the press
+    /// is preceded by a check, and a cancelled drag goes back to where it
+    /// began and lets go there, which most drop targets take as no drop.
+    async fn drag(
+        &self,
+        from: Point,
+        to: Point,
+        geom: &ViewGeom,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Outcome, PlatformError> {
+        let (ax, ay) = self.to_logical(from, geom)?;
+        let (bx, by) = self.to_logical(to, geom)?;
+        if self.under_own_window(ax, ay) {
+            return Err(PlatformError::Failed(
+                "that point is under a wingsuit window, which would take the click itself".into(),
+            ));
+        }
+        self.eis.move_to(ax, ay).map_err(|e| self.eis_err(e))?;
+        tokio::time::sleep(self.hover).await;
+        if cancel.is_some_and(CancelFlag::is_set) {
+            return Ok(Outcome::Cancelled);
+        }
+        self.eis
+            .button(crate::eis::BTN_LEFT, true)
+            .map_err(|e| self.eis_err(e))?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let undo = || async move {
+            self.eis.move_to(ax, ay).map_err(|e| self.eis_err(e))?;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            self.eis
+                .button(crate::eis::BTN_LEFT, false)
+                .map_err(|e| self.eis_err(e))
+        };
+        for (x, y) in drag_steps((ax, ay), (bx, by)) {
+            if cancel.is_some_and(CancelFlag::is_set) {
+                undo().await?;
+                return Ok(Outcome::Cancelled);
+            }
+            self.eis.move_to(x, y).map_err(|e| self.eis_err(e))?;
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+        if cancel.is_some_and(CancelFlag::is_set) {
+            undo().await?;
+            return Ok(Outcome::Cancelled);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        self.eis
+            .button(crate::eis::BTN_LEFT, false)
+            .map_err(|e| self.eis_err(e))?;
+        Ok(Outcome::Injected)
+    }
+
     async fn type_text(&self, text: &str) -> Result<(), PlatformError> {
         for ch in text.chars() {
             let Some(chord) = keys::for_char(ch) else {
@@ -383,6 +446,24 @@ impl LinuxPlatform {
                 format!("{:?}", self.eis.regions()),
             ),
             ("kwin bridge".to_string(), self.kwin.is_some().to_string()),
+            (
+                "cursor feed".to_string(),
+                match self.kwin_state() {
+                    Some(state) => {
+                        let fresh = state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .fresh_cursor()
+                            .is_some();
+                        if fresh {
+                            "live".to_string()
+                        } else {
+                            "one-shot scripts".to_string()
+                        }
+                    }
+                    None => "unavailable".to_string(),
+                },
+            ),
             ("overlay".to_string(), self.overlay.is_some().to_string()),
         ];
         if let Some(k) = &self.kwin_state() {
@@ -546,33 +627,7 @@ impl Platform for LinuxPlatform {
                     .button(crate::eis::BTN_LEFT, false)
                     .map_err(|e| self.eis_err(e))
             }
-            Action::Drag { from, to, .. } => {
-                let (ax, ay) = self.to_logical(*from, geom)?;
-                let (bx, by) = self.to_logical(*to, geom)?;
-                if self.under_own_window(ax, ay) {
-                    return Err(PlatformError::Failed(
-                        "that point is under a wingsuit window, which would take the click itself"
-                            .into(),
-                    ));
-                }
-                self.eis.move_to(ax, ay).map_err(|e| self.eis_err(e))?;
-                tokio::time::sleep(self.hover).await;
-                self.eis
-                    .button(crate::eis::BTN_LEFT, true)
-                    .map_err(|e| self.eis_err(e))?;
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                for i in 1..=8 {
-                    let t = i as f64 / 8.0;
-                    self.eis
-                        .move_to(ax + (bx - ax) * t, ay + (by - ay) * t)
-                        .map_err(|e| self.eis_err(e))?;
-                    tokio::time::sleep(Duration::from_millis(16)).await;
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                self.eis
-                    .button(crate::eis::BTN_LEFT, false)
-                    .map_err(|e| self.eis_err(e))
-            }
+            Action::Drag { from, to, .. } => self.drag(*from, *to, geom, None).await.map(|_| ()),
             Action::Type { text, .. } => self.type_text(text).await,
             Action::Key { combo, .. } => self.combo(combo).await,
             Action::Scroll { x, y, dy, dx } => {
@@ -612,6 +667,18 @@ impl Platform for LinuxPlatform {
             | Action::Annotate { .. }
             | Action::Done { .. }
             | Action::Ask { .. } => Ok(()),
+        }
+    }
+
+    async fn perform_cancellable(
+        &self,
+        action: &Action,
+        geom: &ViewGeom,
+        cancel: &CancelFlag,
+    ) -> Result<Outcome, PlatformError> {
+        match action {
+            Action::Drag { from, to, .. } => self.drag(*from, *to, geom, Some(cancel)).await,
+            other => self.perform(other, geom).await.map(|_| Outcome::Injected),
         }
     }
 
@@ -671,5 +738,19 @@ impl Platform for LinuxPlatform {
 
     fn poll_events(&self) -> Vec<wingsuit_core::platform::PlatformEvent> {
         self.poll_overlay()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drag_walks_from_its_start_to_its_end_in_eight_steps() {
+        let steps = drag_steps((10.0, 20.0), (90.0, -60.0));
+        assert_eq!(steps.len(), 8);
+        assert_eq!(steps[0], (20.0, 10.0));
+        assert_eq!(steps[7], (90.0, -60.0));
+        assert!(steps.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 > w[1].1));
     }
 }

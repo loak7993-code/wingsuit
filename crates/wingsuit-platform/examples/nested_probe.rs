@@ -211,10 +211,29 @@ async fn kwin_and_overlay_only(out: PathBuf) -> anyhow::Result<()> {
         }
         println!("  active: {:?}", s.active().map(|w| w.cls.clone()));
     }
-    // Give the D-Bus monitor in the harness time to catch the traffic.
+    // Give the D-Bus monitor in the harness time to catch the traffic, and the
+    // bridge's timer time to push the cursor position a few times.
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    {
+        let state = bridge.state();
+        let s = state.lock().unwrap();
+        println!(
+            "  cursor feed: {} (last position {:?}, {:?} old)",
+            if s.fresh_cursor().is_some() {
+                "live"
+            } else {
+                "silent"
+            },
+            s.cursor,
+            s.cursor_at.map(|at| at.elapsed())
+        );
+    }
+    let started = std::time::Instant::now();
     let cursor = bridge.cursor().await;
-    println!("  cursor via one-shot script: {cursor:?}");
+    println!("  cursor read in {:?}: {cursor:?}", started.elapsed());
+    if started.elapsed() > Duration::from_millis(20) {
+        println!("  (slow: served by a one-shot script, the feed is not running)");
+    }
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let (palette, _) = wingsuit_platform::theme::detect();

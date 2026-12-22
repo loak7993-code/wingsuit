@@ -68,7 +68,10 @@ focused app cannot be identified.
 `[guard]` decides when a second model looks at a step: `always`, `on-risk` (the
 default: first steps, state-changing actions, anything the rules flagged) or
 `off`. The reviewer is told what you asked for and judges the step against
-it. It fails closed: an unreachable reviewer, or one that answers outside the
+it. In the stream loop a step is a plan of up to eight actions; the reviewer
+sees the whole plan once, before any of it runs, and anything that takes the
+executor off that plan sends it back for a new plan and a new review. The
+reviewer fails closed: an unreachable reviewer, or one that answers outside the
 expected format, puts every action of the step in front of you, whatever the
 gates say. Any finding against an action asks for a human, off task and
 injected instructions included; a finding about the whole step, or an "ask"
@@ -94,6 +97,11 @@ The built-in rules always run and need no model.
 - wingsuit's own windows (the chat window, the bubble) are always blanked, and
   a click that would land on one is refused instead of sent.
 - Frames are never written to disk unless you set `audit.screenshots`.
+- In the stream loop nothing downstream can hold an unmasked pixel: a captured
+  frame becomes a private one in a single function that cuts it to the window
+  and blanks the others, that type has no other constructor, and only it
+  reaches the frame ring, the planner and the target tracker. The same two
+  steps (`mask`, then `cut`) serve the turn loop.
 
 ## 6. Watching and interrupting
 
@@ -102,21 +110,36 @@ The built-in rules always run and need no model.
 - Step mode confirms every step before it runs.
 - Pause and Resume from the overlay, `wingsuit pause`, or a shortcut you bind.
 - If the pixels under a click target changed since the model looked, the
-  action is dropped and the model looks again.
+  action is dropped and the model looks again. In the stream loop a target
+  that moved a little (up to 24 px, found again by matching the pixels around
+  it) is followed; one that is gone is dropped, with the rest of the plan.
+- In the stream loop (`[agent] loop = "stream"`, the default) the executor
+  reads your instructions before every action. A steer (`wingsuit say`, a
+  message from the chat window, a push-to-talk transcript) drops the actions
+  still waiting, and the planner plans again with the new instruction, which
+  is reviewed again. The same happens when you pause, when the pointer is not
+  where the executor left it, when another window takes focus, when an action
+  changes a fifth of the window or more, and when a budget is reached. A
+  steer that arrives while the planner is thinking cancels that model call;
+  its reply is never run.
 - If the compositor reports that the pointer is not where the agent left it,
   the task pauses until you resume.
 - `wingsuit stop` and the overlay's Stop button end the task immediately.
 - The chat window and the bubble are clients of the same local socket as the
   command line (`$XDG_RUNTIME_DIR/wingsuit.sock`, writable by your user only).
   They can send tasks, pause, stop and answer a waiting decision; whoever
-  answers first, the overlay or a client, decides. Only one session can run at
+  answers first, the overlay or a client, decides. A status update carries an
+optional `stream` field (the phase, `planning` or `acting`, and how many
+actions of the plan are left); it is left out when there is nothing to say,
+so an older window reads the same bytes. Only one session can run at
   a time: a second `wingsuit listen` steps aside.
 
 ## 7. Budgets
 
 A task stops and asks before exceeding `max_steps`, `max_seconds`, `max_cost_usd`
-(only when prices are configured) or `max_actions_per_minute`. Extending is your
-decision, not the model's.
+(only when prices are configured), `max_actions_per_minute` or `max_actions`
+(injected inputs per task, 120 by default: a plan carries up to eight actions
+where a step used to carry one). Extending is your decision, not the model's.
 
 ## 8. Audit trail
 
@@ -125,6 +148,10 @@ Each decision is one JSON line in
 reviewer's verdict, the policy decision, the injected action with its latency,
 and the task summary. Every line carries the SHA-256 of the previous line, so
 an edit or a deletion between two lines is visible to `wingsuit audit verify`.
+In the stream loop every reviewed plan and every flush is a record too: the
+reason (`steer`, `stop`, `paused`, `pointer`, `focus`, `lost_anchor`,
+`screen_changed`, `budget`), the action it stopped at and how many never ran,
+and every click that followed a moved target.
 Secrets are replaced with `[REDACTED]`, and the patterns are the same list the
 built-in rule check uses (passwords and keys, private key blocks, tokens of
 the common cloud providers, card numbers), so the trail cannot record what the
@@ -157,6 +184,11 @@ false` silences verified voices as well.
 - A model that is confidently wrong about what a button does. The gates catch
   classes of action, not intent; keep `send`, `purchase` and `delete` at
   `confirm`.
+- A plan's later actions, decided from an earlier screenshot. The executor
+  checks the target of every click against the live frame and drops the plan
+  when the screen is not what was planned for, but it cannot tell a click
+  that is wrong in the same place from one that is right; the reviewer and
+  the gates are what stand between a bad plan and your data.
 - Endpoints that log your frames. Use a local endpoint or read your provider's
   data policy.
 - Key injection is typed through a US key table. Other layouts may produce

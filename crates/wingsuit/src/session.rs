@@ -293,6 +293,8 @@ fn platform_events(platform: &Arc<dyn Platform>) -> Vec<PlatformEvent> {
 mod tests {
     use super::*;
     use crate::ipc::Voice;
+    use wingsuit_core::agent::LoopMode;
+    use wingsuit_core::ipc::StreamInfo;
     use wingsuit_core::platform::FakePlatform;
     use wingsuit_core::provider::ScriptedProvider;
     use wingsuit_core::ui::ConfirmOption;
@@ -375,6 +377,78 @@ mod tests {
             Some(Update::Log { message, .. }) if message.contains("nothing is waiting")
         ));
 
+        cmd_tx.send(Command::Quit).await.unwrap();
+        serve.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_steer_reaches_a_running_plan_and_the_next_plan_carries_it() {
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (updates_tx, mut updates) = broadcast::channel::<Update>(256);
+        let platform = Arc::new(FakePlatform::new(320, 200));
+        let provider = Arc::new(ScriptedProvider::new([
+            r#"{"actions":[{"do":"click","x":10,"y":10},{"do":"wait","ms":600},{"do":"click","x":40,"y":40},{"do":"click","x":80,"y":80}]}"#,
+            r#"{"actions":[{"do":"done","summary":"steered"}]}"#,
+        ]));
+        let mut policy = Policy::default();
+        policy.speed = wingsuit_core::policy::Speed::Fast;
+        let parts = SessionParts {
+            platform: Arc::clone(&platform) as Arc<dyn Platform>,
+            provider: Arc::clone(&provider) as Arc<dyn wingsuit_core::provider::ChatProvider>,
+            guard: None,
+            router: None,
+            policy,
+            audit: Audit::disabled(),
+            settings: AgentSettings {
+                r#loop: LoopMode::Stream,
+                ..AgentSettings::default()
+            },
+        };
+        let serve = tokio::spawn(serve(parts, cmd_rx, updates_tx.clone()));
+        cmd_tx
+            .send(Command::Run {
+                text: "open the menu".into(),
+                source: Voice::Operator,
+            })
+            .await
+            .unwrap();
+        // The status says where the plan is while it runs: three actions left
+        // means the plan is in its wait, with two clicks still queued.
+        let seen = until(&mut updates, |u| {
+            matches!(u, Update::Status { stream: Some(s), .. } if s.phase == "acting" && s.queued == 3)
+        })
+        .await;
+        assert!(
+            seen.iter().any(|u| matches!(u,
+                Update::Status { stream: Some(StreamInfo { phase, queued: 3, plan: 4, .. }), .. }
+                if phase == "acting")),
+            "{seen:?}"
+        );
+        cmd_tx
+            .send(Command::Steer {
+                text: "skip the last one".into(),
+                source: Voice::Operator,
+            })
+            .await
+            .unwrap();
+        let seen = until(&mut updates, |u| matches!(u, Update::Done { .. })).await;
+        assert!(
+            matches!(seen.last(), Some(Update::Done { steps: 2, .. })),
+            "the planner was asked again: {seen:?}"
+        );
+        assert_eq!(
+            platform.actions().len(),
+            1,
+            "the rest of the plan was dropped: {:?}",
+            platform.actions()
+        );
+        let second: String = provider.requests()[1]
+            .messages
+            .iter()
+            .map(|m| m.text_only())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(second.contains("skip the last one"), "{second}");
         cmd_tx.send(Command::Quit).await.unwrap();
         serve.await.unwrap().unwrap();
     }

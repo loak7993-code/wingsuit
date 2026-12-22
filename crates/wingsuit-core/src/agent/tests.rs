@@ -683,3 +683,90 @@ async fn managed_assist_off_refuses_everything() {
     assert!(matches!(report.stop, Some(StopReason::Denied(_))));
     assert!(provider.requests().is_empty());
 }
+
+/// A reviewer that can never be reached.
+struct BrokenReviewer;
+
+#[async_trait::async_trait]
+impl crate::guard::Guard for BrokenReviewer {
+    fn reviewer(&self) -> &str {
+        "broken"
+    }
+
+    async fn review(&self, _input: &crate::guard::GuardInput<'_>) -> crate::guard::GuardReport {
+        crate::guard::GuardReport::failed("broken", "no answer from the reviewer")
+    }
+}
+
+#[tokio::test]
+async fn a_failed_reviewer_makes_even_auto_actions_wait_for_the_operator() {
+    // A plain click: the navigate gate is "auto", so without a reviewer it runs.
+    let platform = FakePlatform::new(320, 200);
+    let provider = Arc::new(ScriptedProvider::new([
+        r#"{"actions":[{"do":"click","x":10,"y":10}]}"#,
+        &done("gave up"),
+    ]));
+    let mut always = policy();
+    always.guard = GuardMode::Always;
+    let report = Agent::new(
+        Arc::new(platform.clone()),
+        provider.clone(),
+        always,
+        Audit::disabled(),
+        channel().1,
+    )
+    .with_model_guard(Arc::new(BrokenReviewer))
+    .run(Request::operator("open the menu"))
+    .await;
+    // The operator denies (the fake platform's default answer): nothing may run.
+    assert_eq!(report.confirmations_asked, 1);
+    assert_eq!(report.confirmations_denied, 1);
+    assert_eq!(report.actions_executed, 0);
+    assert!(platform.actions().is_empty());
+
+    // An off-task finding against one action flags that action alone.
+    let platform = FakePlatform::new(320, 200);
+    let provider = Arc::new(ScriptedProvider::new([
+        r#"{"actions":[{"do":"move","x":1,"y":1},{"do":"click","x":10,"y":10}]}"#,
+        &done("gave up"),
+    ]));
+    let mut always = policy();
+    always.guard = GuardMode::Always;
+    let report = Agent::new(
+        Arc::new(platform.clone()),
+        provider.clone(),
+        always,
+        Audit::disabled(),
+        channel().1,
+    )
+    .with_model_guard(Arc::new(OffTaskReviewer))
+    .run(Request::operator("open the menu"))
+    .await;
+    assert_eq!(report.confirmations_asked, 1);
+    assert_eq!(report.confirmations_denied, 1);
+    // The harmless move ran; the flagged click did not.
+    assert_eq!(report.actions_executed, 1);
+    assert_eq!(platform.actions().len(), 1);
+    assert!(matches!(platform.actions()[0], Action::Move { .. }));
+}
+
+/// A reviewer that says the click is off task.
+struct OffTaskReviewer;
+
+#[async_trait::async_trait]
+impl crate::guard::Guard for OffTaskReviewer {
+    fn reviewer(&self) -> &str {
+        "model"
+    }
+
+    async fn review(&self, _input: &crate::guard::GuardInput<'_>) -> crate::guard::GuardReport {
+        let mut report = crate::guard::GuardReport::allow("model");
+        report.decision = crate::guard::Decision::Ask;
+        report.findings.push(crate::guard::FindingReport {
+            code: crate::guard::Finding::OffTask,
+            action: Some(1),
+            detail: "not what the operator asked for".into(),
+        });
+        report
+    }
+}

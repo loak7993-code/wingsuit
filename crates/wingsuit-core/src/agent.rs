@@ -817,6 +817,9 @@ impl Agent {
             return Flow::Continue;
         }
         run.blocks_in_row = 0;
+        // A reviewer that failed, or worried about the step as a whole, puts
+        // every action in front of the operator, whatever the gates say.
+        let step_flagged = review.step_flagged();
         run.conversation
             .push(ChatMessage::text(Role::Assistant, reply.text.clone()));
 
@@ -929,7 +932,7 @@ impl Agent {
                 app: &window,
                 source: &run.source,
                 approved: run.approved.contains(&risk),
-                flagged: review.flagged(idx),
+                flagged: review.flagged(idx) || step_flagged,
             };
             match self.policy.evaluate(&query) {
                 Verdict::Deny(why) => {

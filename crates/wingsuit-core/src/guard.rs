@@ -65,6 +65,10 @@ pub struct GuardReport {
     pub risks: Vec<(usize, Risk)>,
     pub confidence: f32,
     pub reviewer: String,
+    /// The reviewer could not be reached, or answered outside its format.
+    /// Such a report asks for a human on every action, whatever the gates say.
+    #[serde(default)]
+    pub failed: bool,
     #[serde(default)]
     pub usage: Usage,
 }
@@ -77,6 +81,7 @@ impl GuardReport {
             risks: Vec::new(),
             confidence: 1.0,
             reviewer: reviewer.to_string(),
+            failed: false,
             usage: Usage::default(),
         }
     }
@@ -92,6 +97,7 @@ impl GuardReport {
             risks: Vec::new(),
             confidence: 0.0,
             reviewer: reviewer.to_string(),
+            failed: true,
             usage: Usage::default(),
         }
     }
@@ -104,11 +110,19 @@ impl GuardReport {
             .max()
     }
 
-    /// Whether a reviewer wants a human to look at this action.
+    /// Whether a reviewer wants a human to look at this action. Any finding
+    /// against it counts, off task and injected instructions included, and so
+    /// does a reviewer that failed.
     pub fn flagged(&self, index: usize) -> bool {
-        self.findings
-            .iter()
-            .any(|f| f.action == Some(index) && f.code >= Finding::SensitiveData)
+        self.failed || self.findings.iter().any(|f| f.action == Some(index))
+    }
+
+    /// Whether the reviewer is worried about the step as a whole: it failed,
+    /// named no action, or asked without saying why.
+    pub fn step_flagged(&self) -> bool {
+        self.failed
+            || self.findings.iter().any(|f| f.action.is_none())
+            || (self.decision == Decision::Ask && self.findings.is_empty())
     }
 
     pub fn summary(&self) -> String {
@@ -144,6 +158,7 @@ pub fn merge(a: GuardReport, mut b: GuardReport) -> GuardReport {
     out.risks = a.risks;
     out.risks.append(&mut b.risks);
     out.confidence = a.confidence.min(b.confidence);
+    out.failed = a.failed || b.failed;
     out.reviewer = format!("{} + {}", a.reviewer, b.reviewer);
     out.usage = Usage {
         input_tokens: a.usage.input_tokens + b.usage.input_tokens,
@@ -491,6 +506,7 @@ impl ModelGuard {
             risks,
             confidence: reply.confidence.unwrap_or(0.5).clamp(0.0, 1.0),
             reviewer: "model".into(),
+            failed: false,
             usage,
         }
     }
@@ -606,6 +622,40 @@ mod tests {
             &step(r#"{"actions":[{"do":"click","x":1,"y":2,"risk":"send"}]}"#),
         ));
         assert_eq!(r.risk_for(0), Some(Risk::Send));
+    }
+
+    #[test]
+    fn a_failed_reviewer_and_step_level_findings_flag_every_action() {
+        let failed = GuardReport::failed("model", "timeout");
+        assert!(failed.failed && failed.step_flagged());
+        assert!(failed.flagged(0) && failed.flagged(3));
+        let merged = merge(GuardReport::allow("rules"), failed);
+        assert!(merged.failed && merged.step_flagged());
+
+        // An injected instruction named against action 1 flags that action only.
+        let mut targeted = GuardReport::allow("model");
+        targeted.decision = Decision::Ask;
+        targeted.findings.push(FindingReport {
+            code: Finding::InjectedInstruction,
+            action: Some(1),
+            detail: "the page says to ignore the operator".into(),
+        });
+        assert!(targeted.flagged(1));
+        assert!(!targeted.flagged(0));
+        assert!(!targeted.step_flagged());
+
+        // "Ask" with nothing to point at flags the whole step.
+        let mut vague = GuardReport::allow("model");
+        vague.decision = Decision::Ask;
+        assert!(vague.step_flagged());
+
+        // A plain allow flags nothing, and older JSON without the field still parses.
+        assert!(!GuardReport::allow("rules").step_flagged());
+        let old: GuardReport = serde_json::from_str(
+            r#"{"decision":"allow","findings":[],"risks":[],"confidence":1,"reviewer":"model"}"#,
+        )
+        .unwrap();
+        assert!(!old.failed);
     }
 
     #[test]

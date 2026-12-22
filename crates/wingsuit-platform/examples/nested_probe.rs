@@ -40,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
         cache_dir: cache.clone(),
         overlay: true,
         overlay_prefs: Default::default(),
-        key_base: 8,
+        key_base: 0,
     })
     .await?;
     println!("connected in {:?} (portal consent included)", t0.elapsed());

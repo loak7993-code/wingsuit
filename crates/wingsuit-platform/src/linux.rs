@@ -42,7 +42,9 @@ pub struct LinuxOptions {
     pub cache_dir: PathBuf,
     pub overlay: bool,
     pub overlay_prefs: OverlayPrefs,
-    /// Keycode offset the compositor expects on the libei channel: 8 (xkb style) on KDE.
+    /// Offset added to Linux key codes before they go out on the libei channel.
+    /// libei takes the codes of linux/input-event-codes.h as they are, so this
+    /// is 0. It exists only for a compositor that turns out to differ.
     pub key_base: u32,
 }
 

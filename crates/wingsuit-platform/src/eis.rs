@@ -109,15 +109,14 @@ fn apply(command: EisCommand, shared: &Arc<Mutex<Shared>>, key_base: u32) {
                 );
                 return;
             };
-            held.device().frame(serial, now_micros());
             abs.motion_absolute(x as f32, y as f32);
+            held.device().frame(serial, now_micros());
         }
         EisCommand::Button(button, press) => {
             let Some(held) = &s.pointer else { return };
             let Some(btn) = held.interface::<ei::button::Button>() else {
                 return;
             };
-            held.device().frame(serial, now_micros());
             btn.button(
                 button,
                 if press {
@@ -126,22 +125,23 @@ fn apply(command: EisCommand, shared: &Arc<Mutex<Shared>>, key_base: u32) {
                     ei::button::ButtonState::Released
                 },
             );
+            held.device().frame(serial, now_micros());
         }
         EisCommand::Scroll(dx_steps, dy_steps) => {
             let Some(held) = &s.pointer else { return };
             let Some(scroll) = held.interface::<ei::scroll::Scroll>() else {
                 return;
             };
-            held.device().frame(serial, now_micros());
             scroll.scroll_discrete(dx_steps * 120, dy_steps * 120);
             scroll.scroll_stop((dx_steps == 0) as u32, (dy_steps == 0) as u32, 0);
+            held.device().frame(serial, now_micros());
         }
         EisCommand::Key(code, press) => {
             let Some(held) = &s.keyboard else { return };
             let Some(keyboard) = held.interface::<ei::keyboard::Keyboard>() else {
                 return;
             };
-            held.device().frame(serial, now_micros());
+            // libei wants the key codes of linux/input-event-codes.h as they are.
             keyboard.key(
                 code + key_base,
                 if press {
@@ -150,6 +150,7 @@ fn apply(command: EisCommand, shared: &Arc<Mutex<Shared>>, key_base: u32) {
                     ei::keyboard::KeyState::Released
                 },
             );
+            held.device().frame(serial, now_micros());
         }
     }
 }

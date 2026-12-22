@@ -716,7 +716,7 @@ fn linux_options(cfg: &Config, paths: &Paths, desktop: &Desktop) -> LinuxOptions
         cache_dir: paths.cache_dir.clone(),
         overlay: !desktop.no_overlay,
         overlay_prefs: cfg.overlay.clone(),
-        key_base: 8,
+        key_base: 0,
     }
 }
 

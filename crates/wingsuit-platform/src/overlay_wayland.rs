@@ -62,6 +62,41 @@ pub enum OverlayCmd {
     },
 }
 
+/// Linux key codes, as wl_keyboard and libei send them. The X11 offset of 8
+/// is a thing of X11: here Space is 57, not 65.
+mod key {
+    pub const ESC: u32 = 1;
+    pub const E: u32 = 18;
+    pub const T: u32 = 20;
+    pub const Y: u32 = 21;
+    pub const ENTER: u32 = 28;
+    pub const N: u32 = 49;
+    pub const SPACE: u32 = 57;
+}
+
+/// The option a pressed key picks on a pending decision, if any.
+fn choice_for_key(card: &ConfirmCard, evdev: u32) -> Option<ConfirmOption> {
+    let has = |o| card.options.contains(&o);
+    match evdev {
+        key::Y if has(ConfirmOption::Approve) => Some(ConfirmOption::Approve),
+        key::N if has(ConfirmOption::Deny) => Some(ConfirmOption::Deny),
+        key::T if has(ConfirmOption::ApproveForTask) => Some(ConfirmOption::ApproveForTask),
+        key::E if has(ConfirmOption::Extend) => Some(ConfirmOption::Extend),
+        key::ENTER => card.options.first().copied(),
+        key::ESC => Some(ConfirmOption::Stop),
+        _ => None,
+    }
+}
+
+/// What a key does while no decision is pending.
+fn bare_key(evdev: u32) -> Option<OverlayEvent> {
+    match evdev {
+        key::SPACE => Some(OverlayEvent::PausePressed),
+        key::ESC => Some(OverlayEvent::StopPressed),
+        _ => None,
+    }
+}
+
 /// Where the answer to a pending decision goes. The overlay's buttons and the
 /// chat window share it; whoever answers first wins.
 pub type ConfirmReply = Arc<Mutex<Option<oneshot::Sender<ConfirmOption>>>>;
@@ -345,32 +380,15 @@ impl OverlayState {
     }
 
     fn on_key(&mut self, evdev: u32, qh: &QueueHandle<Self>) -> Result<(), OverlayError> {
-        const ESC: u32 = 1;
-        const ENTER: u32 = 28;
-        const SPACE: u32 = 57;
-        const E: u32 = 18;
-        const T: u32 = 23;
-        const Y: u32 = 21;
-        const N: u32 = 49;
         if let Some((card, _)) = &self.pending {
-            let has = |o| card.options.contains(&o);
-            let choice = match evdev {
-                Y if has(ConfirmOption::Approve) => Some(ConfirmOption::Approve),
-                N if has(ConfirmOption::Deny) => Some(ConfirmOption::Deny),
-                T if has(ConfirmOption::ApproveForTask) => Some(ConfirmOption::ApproveForTask),
-                E if has(ConfirmOption::Extend) => Some(ConfirmOption::Extend),
-                ENTER => card.options.first().copied(),
-                ESC => Some(ConfirmOption::Stop),
-                _ => None,
-            };
-            if let Some(choice) = choice {
+            if let Some(choice) = choice_for_key(card, evdev) {
                 return self.resolve(choice, qh);
             }
             return Ok(());
         }
-        match evdev {
-            SPACE => self.emit(OverlayEvent::PausePressed),
-            ESC => self.emit(OverlayEvent::StopPressed),
+        match bare_key(evdev) {
+            Some(OverlayEvent::PausePressed) => self.emit(OverlayEvent::PausePressed),
+            Some(OverlayEvent::StopPressed) => self.emit(OverlayEvent::StopPressed),
             _ => {}
         }
         Ok(())
@@ -586,8 +604,9 @@ impl Dispatch<WlKeyboard, ()> for OverlayState {
                 ..
             } => {
                 if key_state == wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed) {
-                    let evdev = key.saturating_sub(8);
-                    let _ = state.on_key(evdev, qh);
+                    // wl_keyboard already sends Linux key codes. Subtracting
+                    // the X11 offset here turned Space into N, which is Deny.
+                    let _ = state.on_key(key, qh);
                 }
             }
             wl_keyboard::Event::Enter { .. } => {
@@ -947,5 +966,56 @@ fn run(
         {
             guard.read().map_err(wl)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(options: &[ConfirmOption]) -> ConfirmCard {
+        ConfirmCard {
+            title: "Send an email?".into(),
+            body: "click Send".into(),
+            context: None,
+            why: None,
+            options: options.to_vec(),
+            tone: wingsuit_core::ui::Tone::Decision,
+        }
+    }
+
+    #[test]
+    fn keys_map_to_the_options_they_name() {
+        let all = card(&[
+            ConfirmOption::Approve,
+            ConfirmOption::Deny,
+            ConfirmOption::ApproveForTask,
+            ConfirmOption::Extend,
+            ConfirmOption::Stop,
+        ]);
+        assert_eq!(choice_for_key(&all, key::Y), Some(ConfirmOption::Approve));
+        assert_eq!(choice_for_key(&all, key::N), Some(ConfirmOption::Deny));
+        // 20 is the T key; 23 is I and must do nothing.
+        assert_eq!(
+            choice_for_key(&all, key::T),
+            Some(ConfirmOption::ApproveForTask)
+        );
+        assert_eq!(choice_for_key(&all, 23), None);
+        assert_eq!(choice_for_key(&all, key::E), Some(ConfirmOption::Extend));
+        assert_eq!(choice_for_key(&all, key::ESC), Some(ConfirmOption::Stop));
+        assert_eq!(
+            choice_for_key(&all, key::ENTER),
+            Some(ConfirmOption::Approve)
+        );
+        let plain = card(&[ConfirmOption::Approve, ConfirmOption::Deny]);
+        assert_eq!(choice_for_key(&plain, key::T), None);
+        assert_eq!(choice_for_key(&plain, key::SPACE), None);
+    }
+
+    #[test]
+    fn without_a_card_space_pauses_and_escape_stops() {
+        assert_eq!(bare_key(key::SPACE), Some(OverlayEvent::PausePressed));
+        assert_eq!(bare_key(key::ESC), Some(OverlayEvent::StopPressed));
+        assert_eq!(bare_key(key::N), None);
     }
 }

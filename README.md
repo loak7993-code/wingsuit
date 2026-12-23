@@ -44,7 +44,7 @@ opposite choice each time.
 | Chat window | A decision waits |
 |---|---|
 | <img src="docs/images/chat-conversation.png" width="380" alt="The chat window with a short conversation"> | <img src="docs/images/chat-decision.png" width="380" alt="The chat window with a decision card"> |
-| Your lines on the right, the agent's on the left. Steps, tokens and timings stay out of it. | The agent wants to change a system setting. Approve or deny here, or on the bar. |
+| Your words in a blue bubble on the right, the agent's in a grey one on the left, the same shape either side. Steps, tokens and timings stay out of it. | The agent wants to change a system setting. The question waits above the box you type in, and Approve and Deny weigh the same. |
 
 <p>
   <img src="docs/images/status-bar.png" width="740" alt="The status bar at the top of the screen"><br>
@@ -53,7 +53,18 @@ opposite choice each time.
 
 The **status bar** sits at the top of the screen while the agent works: what it
 is doing, what it just said, and Pause and Stop. The **bubble** is a pill at the
-bottom for quick requests: type, press Enter, and it is gone.
+bottom for quick requests, exactly as tall as what it holds: type, press Enter, and it is gone.
+
+In the chat window, the strip along the top is the instrument rail: the state of
+the session, what the agent is doing right now, and Pause and Stop while it runs.
+Stop is the one red control in the app. When the agent needs you, the rail turns
+amber and the question docks above the composer, so it never scrolls out of sight.
+The window moves with what happens. The readout dissolves from one state into the
+next, Pause and Stop arrive from the edge, a new line from the agent arrives
+tinted and settles (and again for what arrived while the window was away), the question unfolds
+before its answers, Send fills with colour as the first letter lands, and the bubble
+arrives when summoned and folds away when dismissed. Reduce Motion turns all of it
+into short fades.
 
 ## Install
 
@@ -188,8 +199,10 @@ on the roadmap; neither is written.
 | Real model end to end on the fake app | verified | `wingsuit demo --live`: the send gate asked, runs from 6.9 s |
 | Capture, KWin bridge, pointer injection, overlay on a live Plasma session | verified | `wingsuit selftest` on Plasma 6.7: 1920x1080 frames, the compositor confirmed the pointer moved, the overlay appears in the capture |
 | KWin bridge and overlay on a real compositor, without a desktop | verified | `dev/nested-kwin.sh` runs the probe inside a private nested KWin |
-| Chat window and bubble | verified without touching the pointer | Rune's headless runner: snapshots of every state in both themes; scripts that type a task, press Enter and tap Send, Pause, Stop, Approve and Deny against a stand-in session that logs every command; a live run that received the conversation and a decision card over the real socket |
-| Text contrast in the chat window | verified | at least 4.5:1 for every text and fill pair in both themes, asserted in a test, with the ink on the accent colour chosen by measurement |
+| Chat window and bubble, without touching the pointer | verified | 18 tests in `wingsuit-chat`. A headless runtime types a task, presses Enter, watches the question dock, taps Deny and then Resume, and checks each command arrive at a stand-in session over a real socket. Tab reaches every control, and Enter or Space presses the one that has focus. The animations are checked the same way: a new line from the agent is marked once and the mark is gone, history is never marked, the readout is keyed by what it says, and the bubble arrives after a summons and folds away before it closes. Scripted runs of the real binary reach the session from Send, Pause, Stop, Approve, Deny and Stop the task in the window, and from Enter, Approve and Escape in the bubble; the same test also taps Resume once the session reports a pause. Snapshots of every state in both themes, at full size and at the smallest (340x480), where nothing leaves the window (asserted in a test) |
+| The animations on the live desktop | not verified | each was recorded headlessly, frame by frame, from the real binary against the stand-in session. The bubble's arrival on the hotkey path mounts its content three frames after the window opens, on the assumption that KWin counts it as on screen by then; only a live run can say |
+| The redesigned chat window and bubble on the live desktop | not verified | everything above is headless. The new window has not been opened on a real session yet, so moving, focusing and minimizing on KWin are unchecked for it |
+| Text contrast in the chat window | verified | at least 4.5:1 for every text and fill pair in both themes, asserted in a test. The ink on the accent, the accent and the horizon amber where they are used as text, and the ink on Stop are all chosen by measurement, because the theme's own accent is too dark to read on a dark surface and too light to read on a white one |
 | Agent looks past wingsuit's own window when it has focus | verified | a unit test on the window list; live, `wingsuit status` named the window in front while the chat window was open |
 | Keyboard injection on the live desktop | not verified | the test window could not get focus while a game held it; `wingsuit selftest --typing` runs the check when it can |
 | Chat window minimizing during a task | not verified | it needs a real task, which moves the pointer |
@@ -224,7 +237,9 @@ on the roadmap; neither is written.
 
 The chat window takes two environment variables: `WINGSUIT_CHAT_ZOOM` (for
 example `1.2`) enlarges all of it, and `WINGSUIT_CHAT_STAY=1` keeps it in place
-while the agent works.
+while the agent works. It opens at 440x600 and can be resized down to 340x480;
+below 400 wide the rail keeps the state and drops the headline. Enter sends and
+Shift+Enter starts a new line; the box grows with what you type, up to six lines.
 
 `~` in `api_key_cmd` is expanded by wingsuit itself. The control socket is
 created readable and writable by your user only, and the session refuses
@@ -263,7 +278,7 @@ crates/wingsuit-core       policy, guard, budget, audit, agent loop, providers, 
 crates/wingsuit-overlay    theme blender and renderer for the status bar and decision card
 crates/wingsuit-platform   Linux backends: portals, PipeWire capture, libei input, KWin bridge, overlay shell
 crates/wingsuit            the command line and the session
-crates/wingsuit-chat       the chat window and the bubble (Rune)
+crates/wingsuit-chat       the chat window and the bubble (Rune); DESIGN.md says why they look the way they do
 dev/                       nested-KWin harness, a stand-in session for tests, endpoint benchmarks
 docs/                      security model, managed policy example, images
 packaging/                 icon and launcher entry

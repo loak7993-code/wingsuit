@@ -23,6 +23,9 @@ pub struct Line {
     pub text: String,
     /// The task ended with this line.
     pub final_line: bool,
+    /// Identifies the line for as long as the window shows it, so an animation can be
+    /// tied to this line and not to its position, which shifts when old lines go.
+    pub id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,10 +47,16 @@ pub struct Shared {
     pub paused: bool,
     pub confirm: Option<ConfirmInfo>,
     pub connected: bool,
+    /// No session answered for long enough that we stopped expecting one.
+    pub gave_up: bool,
+    /// A session is being started for us; it takes a few seconds to reach the desktop.
+    pub starting: bool,
     /// The agent spoke during the current turn.
     pub turn_said: bool,
     /// The closing line of a task, shown once its step count is known.
     pub closing: Option<Line>,
+    /// Where line ids have got to.
+    pub next_id: u64,
 }
 
 impl Shared {
@@ -65,36 +74,29 @@ impl Shared {
             .map(|line| line.text.clone())
     }
 
-    /// One short phrase for the status pill, with progress while a task runs.
+    /// One short phrase for the rail: what the agent is doing, never a step counter.
     pub fn status(&self) -> String {
         if !self.connected {
             return "Not connected".into();
         }
         let state = self.state.to_lowercase();
-        let word = if state.contains("decision") {
-            "Waiting for you"
+        if state.contains("decision") {
+            "Waiting for you".into()
         } else if state.contains("think") {
-            "Thinking"
+            "Thinking".into()
         } else if state.contains("act") {
-            "Acting"
+            "Acting".into()
         } else if state.contains("pause") {
-            "Paused"
+            "Paused".into()
         } else if state.contains("listen") {
-            "Listening"
+            "Listening".into()
         } else if state.contains("done") {
-            "Done"
+            "Done".into()
         } else if state.contains("stop") || state.contains("error") {
-            "Stopped"
+            "Stopped".into()
         } else {
-            "Ready"
-        };
-        if !self.busy() {
-            return word.to_string();
+            "Ready".into()
         }
-        format!(
-            "{word}  step {}/{}, {}s",
-            self.step, self.max_steps, self.elapsed_seconds
-        )
     }
 
     /// Folds one update from the session into the picture.
@@ -140,6 +142,7 @@ impl Shared {
                         who: Who::Agent,
                         text,
                         final_line: true,
+                        id: 0,
                     });
                 }
                 end => {
@@ -175,6 +178,7 @@ impl Shared {
                 who,
                 text,
                 final_line,
+                ..
             } = line;
             self.push(who, text, final_line);
         }
@@ -184,10 +188,12 @@ impl Shared {
         if self.transcript.len() >= MAX_LINES {
             self.transcript.remove(0);
         }
+        self.next_id += 1;
         self.transcript.push(Line {
             who,
             text,
             final_line,
+            id: self.next_id - 1,
         });
     }
 }
@@ -289,6 +295,7 @@ impl Link {
                     false,
                 );
             });
+            self.wake();
         }
         sent
     }
@@ -369,6 +376,8 @@ impl Link {
             if starts_left > 0 && self.launcher.as_ref().is_some_and(|path| path.exists()) {
                 starts_left -= 1;
                 eprintln!("wingsuit-chat: no session answers; starting one");
+                self.edit(|s| s.starting = true);
+                self.wake();
                 self.spawn_session();
                 // A fresh session takes a few seconds to reach the desktop.
                 let deadline = std::time::Instant::now() + Duration::from_secs(45);
@@ -377,9 +386,13 @@ impl Link {
                 {
                     std::thread::sleep(Duration::from_millis(500));
                 }
+                self.edit(|s| s.starting = false);
             } else {
-                std::thread::sleep(Duration::from_millis(1500));
+                // Nothing is coming until the user starts a session; say so and keep trying.
+                self.edit(|s| s.gave_up = true);
             }
+            self.wake();
+            std::thread::sleep(Duration::from_millis(1500));
         }
     }
 
@@ -389,7 +402,11 @@ impl Link {
             return;
         };
         *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
-        self.edit(|s| s.connected = true);
+        self.edit(|s| {
+            s.connected = true;
+            s.gave_up = false;
+            s.starting = false;
+        });
         // Watch, not Status: a status request is answered and then the session hangs up.
         self.send(&Command::Watch);
         self.wake();
@@ -574,5 +591,36 @@ mod tests {
         assert!(shared.status().starts_with("Waiting for you"));
         shared.connected = false;
         assert_eq!(shared.status(), "Not connected");
+    }
+
+    #[test]
+    fn every_line_has_its_own_id_for_as_long_as_it_is_shown() {
+        let mut shared = Shared::default();
+        for n in 0..(MAX_LINES + 3) {
+            shared.push(Who::Agent, format!("line {n}"), false);
+        }
+        let ids = shared.transcript.iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(shared.transcript.len(), MAX_LINES);
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids rise: {ids:?}");
+        // The oldest lines are gone and the rest keep the ids they were born with.
+        assert_eq!(ids[0], 3);
+        assert_eq!(ids.last(), Some(&(MAX_LINES as u64 + 2)));
+    }
+
+    #[test]
+    fn a_running_task_shows_what_it_is_doing_not_how_far_it_has_got() {
+        let mut shared = Shared {
+            connected: true,
+            ..Shared::default()
+        };
+        shared.state = "Acting".into();
+        shared.step = 7;
+        shared.max_steps = 40;
+        shared.elapsed_seconds = 19;
+        assert_eq!(shared.status(), "Acting");
+        assert!(shared.busy());
+        shared.state = "idle".into();
+        assert_eq!(shared.status(), "Ready");
+        assert!(!shared.busy());
     }
 }

@@ -3471,6 +3471,7 @@ dependencies = [
 name = "wingsuit-chat"
 version = "0.1.0"
 dependencies = [
+ "image",
  "rune",
  "serde_json",
  "wingsuit-core",

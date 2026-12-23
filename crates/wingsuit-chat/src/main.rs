@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod brand;
 mod link;
 mod views;
 
@@ -18,11 +19,13 @@ use rune::{WindowOptions, WindowSpec};
 use link::{Inbox, Link, Shared};
 
 /// The bubble's size, in points.
-const BUBBLE_W: f32 = 560.0;
-const BUBBLE_H: f32 = 112.0;
-/// The chat window's initial size.
-const CHAT_W: f32 = 440.0;
-const CHAT_H: f32 = 600.0;
+pub const BUBBLE_W: f32 = 560.0;
+/// The canvas the bubble starts on; its window then takes the height of what it holds.
+pub const BUBBLE_H: f32 = 94.0;
+/// The chat window's initial size, and the smallest it can be resized to.
+pub const CHAT_W: f32 = 440.0;
+pub const CHAT_H: f32 = 600.0;
+pub const CHAT_MIN: (f32, f32) = (340.0, 480.0);
 /// Set for `wingsuit bubble`: only the bubble opens, and it quits when dismissed.
 static BUBBLE_ONLY: AtomicBool = AtomicBool::new(false);
 

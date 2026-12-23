@@ -11,3 +11,4 @@ local/llama.cpp/
 local/Vulkan-Headers/
 
 __pycache__/
+local/logs/

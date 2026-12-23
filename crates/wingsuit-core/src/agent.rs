@@ -277,9 +277,7 @@ struct Run {
     approved: HashSet<Risk>,
     step_mode: bool,
     last_seq: u64,
-    /// The stream loop's frame counters: the last ring entry looked at, and
-    /// the one the last screenshot sent to the model came from.
-    frame_seq: u64,
+    /// The stream loop's ring entry the last screenshot sent to the model came from.
     sent: Option<Arc<crate::ring::Entry>>,
     last_pointer: Option<Point>,
     last_action_at: Option<Instant>,
@@ -315,7 +313,6 @@ impl Run {
             approved: HashSet::new(),
             step_mode: false,
             last_seq: 0,
-            frame_seq: 0,
             sent: None,
             last_pointer: None,
             last_action_at: None,

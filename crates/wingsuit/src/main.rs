@@ -330,9 +330,10 @@ async fn run(cli: Cli) -> Result<()> {
                     );
                 }
                 println!(
-                    "  mode: {}, limits: {} steps / {} s / {} actions per minute",
+                    "  mode: {}, limits: {} steps / {} actions / {} s / {} actions per minute",
                     policy.mode.label(),
                     policy.limits.max_steps,
+                    policy.limits.max_actions,
                     policy.limits.max_seconds,
                     policy.limits.max_actions_per_minute
                 );

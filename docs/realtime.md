@@ -38,17 +38,19 @@ frame, transforms it, and pushes it, at most `max_fps` times a second. The
 ring keeps the last few private frames, each with a tile map (mean brightness
 of 16 px cells) for the change detector, and wakes waiters:
 
-- `wait_after(seq, timeout)`: the next frame, already masked and cropped, so
-  the planner never waits for a capture.
+- `wait_after(seq, timeout)`: the next frame, already masked and cropped. The
+  planner does not even need it: it takes `latest()`, which the pump keeps
+  current, and waits only when nothing was ever pushed.
 - `settle(after, pacing)`: waits until the screen stops changing after an
-  action, within the speed's settle limits. Two similar frames in a row or a
-  quiet gap of 80 ms count as stable.
+  action, within the speed's settle limits. Two like frames in a row, or a
+  quiet gap of the speed's minimum settle time (40 ms at fast), mean still.
 - `change(a, b, region)`: the fraction of tiles that differ, whole frame or
   inside one region.
 
-When the newest frame is identical to the one the model last saw, the planner
-is told so in words and the earlier screenshot is reused instead of being
-encoded and sent again.
+When every sampled pixel of the newest frame matches the one the model last
+saw (and that screenshot is still in the conversation), the planner is told so
+in words and the earlier screenshot is reused instead of being encoded and
+sent again. A blinking caret is a change; a click's 5 px mark is too.
 
 The turn loop keeps its own capture path, built on the same two functions
 (`mask`, then `cut`), so both loops mask by the same code.
@@ -116,10 +118,15 @@ in this order:
    ceiling reached flushes the queue, and the budget card follows at the plan
    boundary.
 
-After an injected action the executor waits for the screen to settle. If the
-action changed a large part of the window (a fifth of the tiles or more), the
-rest of the plan was made for a screen that no longer exists, so the queue is
-flushed and the planner looks again.
+After an injected action the executor waits for the screen to settle, then
+asks what the plan does next. A pointer action needs no further check here:
+its own target is compared with the live frame. Typed text tolerates the
+action before it having changed up to half the window, because a field taking
+focus repaints a large part of a window and typing into it is what the plan
+was for. A key press after the action changed a fifth of the window or more
+is stopped: that is the pattern that matters, a confirmation dialog the
+planner never saw, then Enter. The queue is flushed and the planner looks
+again.
 
 Drags run in parts. The platform moves, presses, steps and releases, and the
 executor's cancel flag is checked before each part. A cancelled drag returns
@@ -130,9 +137,10 @@ no drop.
 
 A flush is one audit record (`flush`) with its reason, the action it stopped
 at, how many actions were dropped, and the step number. Reasons: `steer`,
-`stop`,`paused`, `pointer`, `focus`, `lost_anchor`, `screen_changed`,
-`budget`. After a flush the loop returns to the planner with the newest frame
-and a note that says what happened. The new plan is a new step: reviewed
+`stop`, `paused`, `pointer`, `focus`, `lost_anchor`, `screen_changed`,
+`budget`. A steer that cancels a model call is recorded with the phase it
+interrupted (`planning`). After a flush the loop returns to the planner with
+the newest frame and a note that says what happened. The new plan is a new step: reviewed
 again, gated again.
 
 A steer that arrives while the planner is thinking cancels that model call.
@@ -169,10 +177,14 @@ newer one can show how far a plan has got.
 
 `cargo run -p wingsuit-core --example cadence --release` runs one scripted
 scenario through both loops on the fake platform, with zero model latency and
-with 2.5 s per call, and prints ms per action. `wingsuit demo` prints how many
-actions each model call bought. The numbers and their method are in the
-README's Speed section; everything there is the fake platform or the demo,
-not a live desktop.
+with 2.5 s per call, at both speeds, and prints ms per action. `wingsuit demo`
+prints how many actions each model call bought. The numbers and their method
+are in the README's Speed section; everything there is the fake platform or
+the demo, not a live desktop. In short: wingsuit's own cost per action is the
+same in both loops (48 ms at fast, 158 at balanced, mostly the speed setting's
+pacing and settle time); with a model that takes 2.5 s per call the stream
+loop acts 4.3 times sooner per action, because it makes a quarter of a call
+per action instead of 1.12.
 
 ## Not verified
 

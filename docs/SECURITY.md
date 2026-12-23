@@ -118,10 +118,11 @@ The built-in rules always run and need no model.
   message from the chat window, a push-to-talk transcript) drops the actions
   still waiting, and the planner plans again with the new instruction, which
   is reviewed again. The same happens when you pause, when the pointer is not
-  where the executor left it, when another window takes focus, when an action
-  changes a fifth of the window or more, and when a budget is reached. A
-  steer that arrives while the planner is thinking cancels that model call;
-  its reply is never run.
+  where the executor left it, when another window takes focus, when a key press
+  would follow an action that changed a fifth of the window or more (typed
+  text tolerates half: a field taking focus repaints a lot), and when a
+  budget is reached. A steer that arrives while the planner is thinking
+  cancels that model call; its reply is never run.
 - If the compositor reports that the pointer is not where the agent left it,
   the task pauses until you resume.
 - `wingsuit stop` and the overlay's Stop button end the task immediately.

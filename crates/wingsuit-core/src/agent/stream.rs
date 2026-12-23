@@ -184,7 +184,7 @@ impl Agent {
             Start::Finish(stop) => return Flow::Finish(stop),
         };
         self.progress(Phase::Planning, 0, 0);
-        let entry = match self.newest(run, stream, &window).await {
+        let entry = match self.newest(stream, &window).await {
             Ok(entry) => entry,
             Err(e) => {
                 run.action_errors += 1;
@@ -381,8 +381,7 @@ impl Agent {
     /// window on a screen that is not changing, the ring has not followed
     /// yet, so the pump is asked to look again.
     async fn newest(
-        &mut self,
-        run: &mut Run,
+        &self,
         stream: &FrameStream,
         window: &WindowInfo,
     ) -> Result<Arc<Entry>, PlatformError> {
@@ -406,7 +405,6 @@ impl Agent {
                 Err(_) => entry,
             }
         };
-        run.frame_seq = run.frame_seq.max(entry.seq());
         Ok(entry)
     }
 
@@ -465,8 +463,7 @@ impl Agent {
             let raw = plan.step.actions[idx].clone();
             self.progress(Phase::Acting, total - idx, total);
             if let Err(stop) = self.drain(run).await {
-                self.note_flush(run, plan, idx, total - idx, Reason::Stop, json!({}));
-                return Left::End(stop);
+                return self.stopped(run, plan, idx, total - idx, stop);
             }
             if let Some(reason) = plan.interrupted(run) {
                 return self.flush(run, plan, idx, total - idx, reason);
@@ -494,8 +491,7 @@ impl Agent {
                 Action::Wait { ms } => {
                     let wait = Duration::from_millis((*ms).clamp(50, 10_000) as u64);
                     if let Err(stop) = self.sleep(run, wait).await {
-                        self.note_flush(run, plan, idx, total - idx, Reason::Stop, json!({}));
-                        return Left::End(stop);
+                        return self.stopped(run, plan, idx, total - idx, stop);
                     }
                     if let Some(reason) = plan.interrupted(run) {
                         return self.flush(run, plan, idx + 1, total - idx - 1, reason);
@@ -544,15 +540,13 @@ impl Agent {
             };
             // A card can take minutes; read what arrived while it was up.
             if let Err(stop) = self.drain(run).await {
-                self.note_flush(run, plan, idx, total - idx, Reason::Stop, json!({}));
-                return Left::End(stop);
+                return self.stopped(run, plan, idx, total - idx, stop);
             }
             if let Some(reason) = plan.interrupted(run) {
                 return self.flush(run, plan, idx, total - idx, reason);
             }
             if let Err(stop) = self.pace(run).await {
-                self.note_flush(run, plan, idx, total - idx, Reason::Stop, json!({}));
-                return Left::End(stop);
+                return self.stopped(run, plan, idx, total - idx, stop);
             }
             if let Some(reason) = plan.interrupted(run) {
                 return self.flush(run, plan, idx, total - idx, reason);
@@ -629,10 +623,7 @@ impl Agent {
             }
             let settled = match self.wait_still(run, ring, before).await {
                 Ok(settled) => settled,
-                Err(stop) => {
-                    self.note_flush(run, plan, idx, total - idx - 1, Reason::Stop, json!({}));
-                    return Left::End(stop);
-                }
+                Err(stop) => return self.stopped(run, plan, idx, total - idx - 1, stop),
             };
             let limit = plan
                 .step
@@ -664,7 +655,6 @@ impl Agent {
 
     /// Focus, pointer and grounding: everything that decides whether the
     /// screen is still the one the plan was made for. `Err` leaves the plan.
-    #[allow(clippy::too_many_arguments)]
     async fn check_desktop(
         &mut self,
         run: &mut Run,
@@ -895,6 +885,19 @@ impl Agent {
     ) -> Left {
         self.note_flush(run, plan, at, dropped, reason, json!({}));
         Left::Flush
+    }
+
+    /// The same, for a plan the operator stopped.
+    fn stopped(
+        &mut self,
+        run: &mut Run,
+        plan: &Plan,
+        at: usize,
+        dropped: usize,
+        stop: StopReason,
+    ) -> Left {
+        self.note_flush(run, plan, at, dropped, Reason::Stop, json!({}));
+        Left::End(stop)
     }
 }
 

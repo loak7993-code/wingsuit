@@ -91,6 +91,14 @@ pub struct Theme {
     /// Used where the agent is at work and where the operator must decide.
     pub accent: Rgb,
     pub on_accent: Rgb,
+    /// A quiet control on the surface: Pause, Deny.
+    pub control: Rgb,
+    pub control_border: Rgb,
+    /// Stop, the one red control.
+    pub stop: Rgb,
+    pub stop_fill: Rgb,
+    /// Horizon amber: the agent needs the operator.
+    pub horizon: Rgb,
     /// Annotation strokes: fixed neutrals so they read over any content.
     pub mark: Rgb,
     pub mark_shadow: Rgb,
@@ -131,7 +139,18 @@ impl Theme {
         let muted = readable(p.muted, &over, 4.5);
         let accent = readable(p.accent, &over, 4.5);
         let on_accent = readable(p.on_accent, &[p.accent], 4.5);
-        let border = mix(p.window, text, 0.28);
+        // The surface is a raised card; controls and their edges are it, a step lighter.
+        let toward = if dark { text } else { [0, 0, 0] };
+        let border = mix(p.window, toward, 0.14);
+        let control = mix(p.window, toward, 0.095);
+        let control_border = mix(p.window, toward, 0.16);
+        let stop = readable(
+            if dark { [236, 104, 104] } else { [168, 24, 24] },
+            &over,
+            4.5,
+        );
+        let stop_fill = mix(p.window, stop, 0.16);
+        let horizon = readable(if dark { [227, 170, 91] } else { [138, 82, 6] }, &over, 4.5);
         Theme {
             dark,
             opacity,
@@ -139,6 +158,11 @@ impl Theme {
             text,
             muted,
             border,
+            control,
+            control_border,
+            stop,
+            stop_fill,
+            horizon,
             accent,
             on_accent,
             mark: [255, 255, 255],

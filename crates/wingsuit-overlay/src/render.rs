@@ -2,6 +2,7 @@
 //! in the middle when one is pending, and annotations drawn in place.
 
 use std::cmp;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
@@ -135,6 +136,9 @@ pub struct Renderer {
     /// The bubble the motion last saw, so new words fade in again.
     bubble_seen: Option<String>,
     snap_next: bool,
+    /// The mark, decoded once, and its scaled copies.
+    logo: image::RgbaImage,
+    marks: HashMap<u32, Pixmap>,
 }
 
 const FALLBACK_FAMILIES: &[&str] = &[
@@ -146,6 +150,17 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "Roboto",
     "Arial",
 ];
+
+/// The mark from `assets/logo.png`, the same one the chat window shows.
+const LOGO: &[u8] = include_bytes!("../../../assets/logo.png");
+
+/// How a button reads. Approve is the light one; Stop is the one red control; the rest are quiet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonStyle {
+    Primary,
+    Quiet,
+    Stop,
+}
 
 impl Renderer {
     pub fn new(theme: Theme, prefs: &OverlayPrefs) -> Self {
@@ -176,6 +191,10 @@ impl Renderer {
             prev: None,
             bubble_seen: None,
             snap_next: false,
+            logo: image::load_from_memory(LOGO)
+                .expect("assets/logo.png decodes")
+                .to_rgba8(),
+            marks: HashMap::new(),
         }
     }
 
@@ -195,6 +214,30 @@ impl Renderer {
         (width as f32 / 1920.0)
             .min(height as f32 / 1080.0)
             .clamp(0.75, 3.0)
+    }
+
+    /// The mark at `side` by `side` pixels, alpha premultiplied the way tiny-skia stores it.
+    fn mark(&mut self, side: u32) -> Pixmap {
+        let side = side.max(8);
+        if let Some(mark) = self.marks.get(&side) {
+            return mark.clone();
+        }
+        let scaled = image::imageops::resize(
+            &self.logo,
+            side,
+            side,
+            image::imageops::FilterType::Lanczos3,
+        );
+        let mut pixmap = Pixmap::new(side, side).expect("mark pixmap");
+        for (i, px) in scaled.pixels().enumerate() {
+            let a = u32::from(px[3]);
+            for k in 0..3 {
+                pixmap.data_mut()[i * 4 + k] = (u32::from(px[k]) * a / 255) as u8;
+            }
+            pixmap.data_mut()[i * 4 + 3] = px[3];
+        }
+        self.marks.insert(side, pixmap.clone());
+        pixmap
     }
 
     /// Measures a single line of text in pixels.
@@ -605,7 +648,6 @@ impl Renderer {
         let s = self.scale(layout.width, layout.height);
         let size = (self.base_size * s).max(12.0);
         let small = (size * 0.88).max(11.5);
-        let pad = (10.0 * s).max(6.0);
         let row = 44.0 * s;
         let t = self.theme;
         let bar = Rect::new(
@@ -614,38 +656,99 @@ impl Renderer {
             full.w,
             bar_h.round().max(row.round()) as i32,
         );
-        self.panel(px, bar, 6.0 * s, t.surface, t.opacity, t.border);
-        let ind = (12.0 * s).max(10.0) as i32;
-        let indicator = Rect::new(
-            bar.x + (12.0 * s) as i32,
-            bar.y + (row as i32 - ind) / 2,
-            ind,
-            ind,
-        );
-        self.indicator(px, indicator, view.state, t);
-        let text_top = bar.y as f32 + (row - line_h(size)) / 2.0;
-        let mut x = indicator.right() as f32 + 8.0 * s;
-        x += self.text(
+        self.panel(
             px,
-            view.state.label(),
-            x,
-            text_top,
-            size,
-            Weight::MEDIUM,
-            t.text,
-        ) + 8.0 * s;
+            bar,
+            (14.0 * s).max(10.0),
+            t.surface,
+            t.opacity,
+            t.border,
+        );
+        // The mark stands for the agent. A horizon ring around it says it needs the operator.
+        let side = (22.0 * s).round().max(16.0) as u32;
+        let logo = Rect::new(
+            bar.x + (18.0 * s) as i32,
+            bar.y + (row as i32 - side as i32) / 2,
+            side as i32,
+            side as i32,
+        );
+        if view.state == State::Decision
+            && let Some(ring) = rounded_rect(
+                tiny_skia::IntRect::from_ltrb(
+                    logo.x - 3,
+                    logo.y - 3,
+                    logo.right() + 3,
+                    logo.bottom() + 3,
+                )
+                .expect("the mark is on screen")
+                .to_rect(),
+                side as f32 * 0.36,
+            )
+        {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(t.horizon[0], t.horizon[1], t.horizon[2], 255);
+            px.stroke_path(
+                &ring,
+                &paint,
+                &Stroke {
+                    width: (1.5 * s).max(1.0),
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+        let mark = self.mark(side);
+        px.draw_pixmap(
+            logo.x,
+            logo.y,
+            mark.as_ref(),
+            &PixmapPaint {
+                opacity: if view.state == State::Paused {
+                    0.5
+                } else {
+                    1.0
+                },
+                blend_mode: BlendMode::SourceOver,
+                ..PixmapPaint::default()
+            },
+            Transform::identity(),
+            None,
+        );
+        let text_top = bar.y as f32 + (row - line_h(size)) / 2.0;
+        let mut x = logo.right() as f32 + (10.0 * s).max(8.0);
+        // The state word is news only when something waits: a pause, a decision, an end, a stop.
+        if matches!(
+            view.state,
+            State::Paused | State::Decision | State::Done | State::Error
+        ) {
+            let colour = match view.state {
+                State::Decision => t.horizon,
+                State::Error => t.stop,
+                _ => t.muted,
+            };
+            x += self.text(
+                px,
+                view.state.label(),
+                x,
+                text_top,
+                size,
+                Weight::MEDIUM,
+                colour,
+            ) + 8.0 * s;
+        }
         let left = x;
         let right = layout
             .pause
-            .map(|r| r.x as f32 - 8.0 * s)
-            .unwrap_or(bar.right() as f32 - pad);
+            .map(|r| r.x as f32 - (12.0 * s).max(8.0))
+            .unwrap_or(bar.right() as f32 - (16.0 * s).max(10.0));
         let headline = self.fit(
             &view.headline,
             (right - left).max(0.0),
             size,
-            Weight::NORMAL,
+            Weight::MEDIUM,
         );
-        self.text(px, &headline, left, text_top, size, Weight::NORMAL, t.text);
+        self.text(px, &headline, left, text_top, size, Weight::MEDIUM, t.text);
         if let Some(pause) = layout.pause {
             let label = if view.state == State::Paused {
                 "Resume"
@@ -658,8 +761,7 @@ impl Renderer {
                 label,
                 small,
                 t,
-                false,
-                false,
+                ButtonStyle::Quiet,
                 focus == Some(usize::MAX - 1),
             );
         }
@@ -670,8 +772,7 @@ impl Renderer {
                 "Stop",
                 small,
                 t,
-                false,
-                false,
+                ButtonStyle::Stop,
                 focus == Some(usize::MAX),
             );
         }
@@ -712,7 +813,7 @@ impl Renderer {
                         &mut layer,
                         line,
                         // Under the row's text, which starts after the indicator and its gap.
-                        32.0 * s,
+                        (18.0 * s).max(12.0) + side as f32 + (10.0 * s).max(8.0),
                         y,
                         text_size,
                         Weight::NORMAL,
@@ -756,12 +857,34 @@ impl Renderer {
         let pad = (10.0 * s).max(6.0);
         let inset = pad * 1.6;
         let t = self.theme;
-        let title_color = if confirm.tone == Tone::Decision {
-            t.accent
-        } else {
-            t.text
-        };
-        self.panel(px, card, 10.0 * s, t.surface, 1.0, t.border);
+        let title_color = t.text;
+        self.panel(
+            px,
+            card,
+            (16.0 * s).max(10.0),
+            t.surface,
+            1.0,
+            t.control_border,
+        );
+        if confirm.tone == Tone::Decision
+            && let Some(skia) =
+                tiny_skia::IntRect::from_ltrb(card.x, card.y, card.right(), card.bottom())
+            && let Some(path) = rounded_rect(skia.to_rect(), (16.0 * s).max(10.0))
+        {
+            // A question about a risky action carries the horizon, like the chat window's card.
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(t.horizon[0], t.horizon[1], t.horizon[2], 255);
+            px.stroke_path(
+                &path,
+                &paint,
+                &Stroke {
+                    width: (1.5 * s).max(1.0),
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
         let inner = card.w as f32 - 2.0 * inset;
         let x = card.x as f32 + inset;
         let mut y = card.y as f32 + inset;
@@ -793,14 +916,19 @@ impl Renderer {
             y += line_h(lines.small);
         }
         for (i, (rect, option)) in layout.buttons.iter().enumerate() {
+            // Approve is the light button; Stop the red one; the rest are quiet.
+            let style = match option {
+                ConfirmOption::Approve => ButtonStyle::Primary,
+                ConfirmOption::Stop => ButtonStyle::Stop,
+                _ => ButtonStyle::Quiet,
+            };
             self.button(
                 px,
                 *rect,
                 Self::button_label(*option),
                 lines.small,
                 t,
-                i == 0,
-                confirm.tone == Tone::Decision,
+                style,
                 focus == Some(i),
             );
         }
@@ -852,106 +980,6 @@ impl Renderer {
         );
     }
 
-    fn rect_path(rect: Rect) -> Option<Path> {
-        let skia = tiny_skia::IntRect::from_ltrb(rect.x, rect.y, rect.right(), rect.bottom())?;
-        Some(PathBuilder::from_rect(skia.to_rect()))
-    }
-
-    fn fill(&self, pixmap: &mut Pixmap, rect: Rect, color: Rgb) {
-        if let Some(path) = Self::rect_path(rect) {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(color[0], color[1], color[2], 255);
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-
-    /// Shape-coded indicator so state never relies on colour alone.
-    fn indicator(&self, pixmap: &mut Pixmap, r: Rect, state: State, t: Theme) {
-        let c = match state {
-            State::Decision | State::Listening | State::Thinking | State::Acting => t.accent,
-            State::Paused => t.muted,
-            _ => t.text,
-        };
-        match state {
-            State::Acting | State::Error => {
-                self.fill(pixmap, r, c);
-                if state == State::Error {
-                    self.fill(
-                        pixmap,
-                        Rect::new(r.x + 2, r.y + r.h / 2 - 1, r.w - 4, 2),
-                        t.surface,
-                    );
-                    self.fill(
-                        pixmap,
-                        Rect::new(r.x + r.w / 2 - 1, r.y + 2, 2, r.h - 4),
-                        t.surface,
-                    );
-                }
-            }
-            State::Thinking => {
-                self.fill(pixmap, r, c);
-                self.fill(
-                    pixmap,
-                    Rect::new(r.x + 2, r.y + 2, r.w - 4, r.h - 4),
-                    t.surface,
-                );
-                self.fill(
-                    pixmap,
-                    Rect::new(r.x + 2, r.y + r.h / 2, r.w - 4, r.h / 2 - 2),
-                    c,
-                );
-            }
-            State::Paused => {
-                self.fill(pixmap, Rect::new(r.x, r.y, r.w / 3, r.h), c);
-                self.fill(pixmap, Rect::new(r.x + 2 * r.w / 3, r.y, r.w / 3, r.h), c);
-            }
-            State::Listening => {
-                for (i, h) in [0.5f32, 1.0, 0.7].iter().enumerate() {
-                    let h = (r.h as f32 * h) as i32;
-                    self.fill(
-                        pixmap,
-                        Rect::new(r.x + i as i32 * (r.w / 3), r.y + r.h - h, r.w / 3 - 1, h),
-                        c,
-                    );
-                }
-            }
-            State::Decision => {
-                self.fill(pixmap, Rect::new(r.x + r.w / 4, r.y, r.w / 2, r.h), c);
-                self.fill(pixmap, Rect::new(r.x, r.y + r.h / 4, r.w, r.h / 2), c);
-                self.fill(
-                    pixmap,
-                    Rect::new(r.x + r.w / 2 - 1, r.y + 3, 2, r.h / 2 - 3),
-                    t.surface,
-                );
-                self.fill(
-                    pixmap,
-                    Rect::new(r.x + r.w / 2 - 1, r.y + r.h - 5, 2, 2),
-                    t.surface,
-                );
-            }
-            State::Done => {
-                self.fill(pixmap, r, c);
-                self.fill(
-                    pixmap,
-                    Rect::new(r.x + 2, r.y + 2, r.w - 4, r.h - 4),
-                    t.surface,
-                );
-                self.fill(
-                    pixmap,
-                    Rect::new(r.x + r.w / 2 - 2, r.y + r.h / 2 - 2, 4, 4),
-                    c,
-                );
-            }
-            State::Idle => {}
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn button(
         &mut self,
@@ -960,26 +988,23 @@ impl Renderer {
         label: &str,
         size: f32,
         t: Theme,
-        primary: bool,
-        decision: bool,
+        style: ButtonStyle,
         focused: bool,
     ) {
-        let (fill, text) = if primary && decision {
-            (t.accent, t.on_accent)
-        } else if primary {
-            (t.text, t.surface)
-        } else {
-            (t.surface, t.text)
+        let (fill, ink, edge) = match style {
+            ButtonStyle::Primary => (t.text, t.surface, None),
+            ButtonStyle::Quiet => (t.control, t.text, Some(t.control_border)),
+            ButtonStyle::Stop => (t.stop_fill, t.stop, Some(mix_rgb(t.stop_fill, t.stop))),
         };
         let Some(skia) = tiny_skia::IntRect::from_ltrb(rect.x, rect.y, rect.right(), rect.bottom())
         else {
             return;
         };
-        let Some(path) = rounded_rect(skia.to_rect(), 6.0) else {
+        let Some(path) = rounded_rect(skia.to_rect(), rect.h as f32 * 0.36) else {
             return;
         };
         let mut paint = Paint::default();
-        paint.set_color_rgba8(fill[0], fill[1], fill[2], if primary { 255 } else { 235 });
+        paint.set_color_rgba8(fill[0], fill[1], fill[2], 255);
         pixmap.fill_path(
             &path,
             &paint,
@@ -987,8 +1012,8 @@ impl Renderer {
             Transform::identity(),
             None,
         );
-        if !primary {
-            paint.set_color_rgba8(t.border[0], t.border[1], t.border[2], 255);
+        if let Some(edge) = edge {
+            paint.set_color_rgba8(edge[0], edge[1], edge[2], 255);
             pixmap.stroke_path(
                 &path,
                 &paint,
@@ -1001,7 +1026,8 @@ impl Renderer {
             );
         }
         if focused {
-            paint.set_color_rgba8(t.text[0], t.text[1], t.text[2], 255);
+            // The same blue ring the chat window's input has.
+            paint.set_color_rgba8(t.accent[0], t.accent[1], t.accent[2], 255);
             pixmap.stroke_path(
                 &path,
                 &paint,
@@ -1016,9 +1042,8 @@ impl Renderer {
         let w = self.measure(label, size, Weight::MEDIUM);
         let x = rect.x as f32 + (rect.w as f32 - w) / 2.0;
         let y = rect.y as f32 + (rect.h as f32 - line_h(size)) / 2.0;
-        self.text(pixmap, label, x, y, size, Weight::MEDIUM, text);
+        self.text(pixmap, label, x, y, size, Weight::MEDIUM, ink);
     }
-
     fn annotation(
         &mut self,
         pixmap: &mut Pixmap,
@@ -1153,6 +1178,12 @@ impl Renderer {
         );
         width
     }
+}
+
+/// Halfway between two colours, for an edge that belongs to its fill.
+fn mix_rgb(a: Rgb, b: Rgb) -> Rgb {
+    let mid = |x: u8, y: u8| ((u16::from(x) + u16::from(y)) / 2) as u8;
+    [mid(a[0], b[0]), mid(a[1], b[1]), mid(a[2], b[2])]
 }
 
 /// A rounded rectangle path with cubic corners.

@@ -259,7 +259,7 @@ impl Palette {
     pub const fn midnight() -> Self {
         Palette {
             dark: true,
-            window: [18, 19, 20],
+            window: [28, 29, 32],
             text: [239, 240, 242],
             muted: [162, 165, 170],
             accent: BLUE,

@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 use wingsuit_core::agent::{Agent, AgentEvent, AgentSettings, TaskReport, UserEvent};
 use wingsuit_core::audit::Audit;
 use wingsuit_core::guard::Guard;
-use wingsuit_core::ipc::{ConfirmInfo, MessageEnd, Speaker, Update};
+use wingsuit_core::ipc::{ConfirmInfo, MessageEnd, Speaker, StreamInfo, Update};
 use wingsuit_core::platform::Platform;
 use wingsuit_core::platform::PlatformEvent;
 use wingsuit_core::policy::Policy;
@@ -37,6 +37,8 @@ struct Running {
     /// What the agent says out loud, for the chat transcript.
     says: Option<mpsc::Receiver<AgentEvent>>,
     started: Instant,
+    /// Where the stream loop is, when it has said.
+    progress: Option<wingsuit_core::agent::Progress>,
 }
 
 /// Runs the session until Quit or until the command channel closes.
@@ -114,7 +116,13 @@ pub async fn serve(
                                 continue;
                             }
                             let (handle, events, says) = start(std::mem::take(&mut history), text, source.into());
-                            running = Some(Running { handle, events, says: Some(says), started: Instant::now() });
+                            running = Some(Running {
+                                handle,
+                                events,
+                                says: Some(says),
+                                started: Instant::now(),
+                                progress: None,
+                            });
                             paused = false;
                         }
                         Command::Stop => { let _ = updates.send(Update::Log { message: "nothing is running".into(), detail: false }); }
@@ -149,7 +157,8 @@ pub async fn serve(
             }
             said = next_say(running.as_mut()), if running.is_some() => {
                 match said {
-                    Some(line) => { let _ = updates.send(transcript_line(line)); }
+                    Some(AgentEvent::Progress(p)) => { if let Some(run) = running.as_mut() { run.progress = Some(p); } }
+                    Some(line) => { if let Some(update) = transcript_line(line) { let _ = updates.send(update); } }
                     // The agent is gone and its channel closed: stop asking, or the loop would spin.
                     None => { if let Some(run) = running.as_mut() { run.says = None; } }
                 }
@@ -172,7 +181,14 @@ pub async fn serve(
                 // The agent's last words can still be in the queue when the task ends.
                 if let Some(says) = run.says.as_mut() {
                     while let Ok(said) = says.try_recv() {
-                        let _ = updates.send(transcript_line(said));
+                        match said {
+                            AgentEvent::Progress(p) => run.progress = Some(p),
+                            line => {
+                                if let Some(update) = transcript_line(line) {
+                                    let _ = updates.send(update);
+                                }
+                            }
+                        }
                     }
                 }
                 if !run.handle.is_finished() {
@@ -215,19 +231,21 @@ async fn next_say(running: Option<&mut Running>) -> Option<AgentEvent> {
     }
 }
 
-fn transcript_line(said: AgentEvent) -> Update {
+/// The transcript line for something the agent said; progress is not said.
+fn transcript_line(said: AgentEvent) -> Option<Update> {
     let (text, end) = match said {
         AgentEvent::Say(text) => (text, None),
         AgentEvent::Done(text) => (text, Some(MessageEnd::Done)),
         AgentEvent::Ask(text) => (text, Some(MessageEnd::Asked)),
         AgentEvent::Failed(text) => (text, Some(MessageEnd::Failed)),
+        AgentEvent::Progress(_) => return None,
     };
-    Update::Message {
+    Some(Update::Message {
         speaker: Speaker::Agent,
         text,
         final_line: end.is_some(),
         end,
-    }
+    })
 }
 
 async fn status(platform: &Arc<dyn Platform>, running: Option<&Running>, paused: bool) -> Update {
@@ -262,6 +280,7 @@ async fn status(platform: &Arc<dyn Platform>, running: Option<&Running>, paused:
         elapsed_seconds: running.map(|r| r.started.elapsed().as_secs()).unwrap_or(0),
         paused,
         confirm: view.confirm.as_ref().map(ConfirmInfo::from),
+        stream: running.and_then(|r| r.progress).map(StreamInfo::from),
     }
 }
 
@@ -274,6 +293,8 @@ fn platform_events(platform: &Arc<dyn Platform>) -> Vec<PlatformEvent> {
 mod tests {
     use super::*;
     use crate::ipc::Voice;
+    use wingsuit_core::agent::LoopMode;
+    use wingsuit_core::ipc::StreamInfo;
     use wingsuit_core::platform::FakePlatform;
     use wingsuit_core::provider::ScriptedProvider;
     use wingsuit_core::ui::ConfirmOption;
@@ -356,6 +377,78 @@ mod tests {
             Some(Update::Log { message, .. }) if message.contains("nothing is waiting")
         ));
 
+        cmd_tx.send(Command::Quit).await.unwrap();
+        serve.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_steer_reaches_a_running_plan_and_the_next_plan_carries_it() {
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (updates_tx, mut updates) = broadcast::channel::<Update>(256);
+        let platform = Arc::new(FakePlatform::new(320, 200));
+        let provider = Arc::new(ScriptedProvider::new([
+            r#"{"actions":[{"do":"click","x":10,"y":10},{"do":"wait","ms":600},{"do":"click","x":40,"y":40},{"do":"click","x":80,"y":80}]}"#,
+            r#"{"actions":[{"do":"done","summary":"steered"}]}"#,
+        ]));
+        let mut policy = Policy::default();
+        policy.speed = wingsuit_core::policy::Speed::Fast;
+        let parts = SessionParts {
+            platform: Arc::clone(&platform) as Arc<dyn Platform>,
+            provider: Arc::clone(&provider) as Arc<dyn wingsuit_core::provider::ChatProvider>,
+            guard: None,
+            router: None,
+            policy,
+            audit: Audit::disabled(),
+            settings: AgentSettings {
+                r#loop: LoopMode::Stream,
+                ..AgentSettings::default()
+            },
+        };
+        let serve = tokio::spawn(serve(parts, cmd_rx, updates_tx.clone()));
+        cmd_tx
+            .send(Command::Run {
+                text: "open the menu".into(),
+                source: Voice::Operator,
+            })
+            .await
+            .unwrap();
+        // The status says where the plan is while it runs: three actions left
+        // means the plan is in its wait, with two clicks still queued.
+        let seen = until(&mut updates, |u| {
+            matches!(u, Update::Status { stream: Some(s), .. } if s.phase == "acting" && s.queued == 3)
+        })
+        .await;
+        assert!(
+            seen.iter().any(|u| matches!(u,
+                Update::Status { stream: Some(StreamInfo { phase, queued: 3, plan: 4, .. }), .. }
+                if phase == "acting")),
+            "{seen:?}"
+        );
+        cmd_tx
+            .send(Command::Steer {
+                text: "skip the last one".into(),
+                source: Voice::Operator,
+            })
+            .await
+            .unwrap();
+        let seen = until(&mut updates, |u| matches!(u, Update::Done { .. })).await;
+        assert!(
+            matches!(seen.last(), Some(Update::Done { steps: 2, .. })),
+            "the planner was asked again: {seen:?}"
+        );
+        assert_eq!(
+            platform.actions().len(),
+            1,
+            "the rest of the plan was dropped: {:?}",
+            platform.actions()
+        );
+        let second: String = provider.requests()[1]
+            .messages
+            .iter()
+            .map(|m| m.text_only())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(second.contains("skip the last one"), "{second}");
         cmd_tx.send(Command::Quit).await.unwrap();
         serve.await.unwrap().unwrap();
     }

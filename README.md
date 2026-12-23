@@ -17,8 +17,9 @@
 ![The chat window, the status bar and the bubble](docs/images/hero.png)
 
 wingsuit operates a desktop the way you would: it looks at the screen, decides
-one step, and does it. What sets it apart is everything around that loop. Every
-action passes a policy engine first, and risky actions wait for you. The screen
+a short plan, and runs it while you can still change its course. What sets it
+apart is everything around that loop. Every action passes a policy engine
+first, and risky actions wait for you. The screen
 is cropped to the window you are in and other windows are blanked before a
 frame leaves the machine. Any vision model can drive it, local or cloud, so no
 vendor's plan decides how much you may use it.
@@ -31,11 +32,11 @@ opposite choice each time.
 
 | The problem with Skydive | What wingsuit does instead |
 |---|---|
-| Tied to OpenAI models and a Pro plan; whole weeks of use measured in hours | Any OpenAI-compatible endpoint (Z.ai, OpenRouter, LM Studio, llama.cpp, vLLM), Anthropic, Gemini or Ollama. Hard budgets in steps, seconds, money and actions per minute. |
+| Tied to OpenAI models and a Pro plan; whole weeks of use measured in hours | Any OpenAI-compatible endpoint (Z.ai, OpenRouter, LM Studio, llama.cpp, vLLM), Anthropic, Gemini or Ollama. Hard budgets in steps, actions, seconds, money and actions per minute. |
 | Streams the whole screen to the vendor; other windows are visible; nothing can be excluded | Sends only the window you are working in when the compositor can find it, and blanks every other window first, wingsuit's own included. A local endpoint keeps frames on the machine. An administrator can forbid cloud endpoints outright. |
 | Audio from a call could trigger actions (the "Acoustic Cascade" finding) | Audio is untrusted input, like screen text. A voice cannot start a task or reuse an earlier approval, and a second model reviews steps that follow voice instructions. |
 | Screen text can steer the agent (prompt injection) | The prompt tells the model that screen text is data. A reviewer that fails asks a human instead of waving the step through. You confirm sends, purchases, deletions and system changes. Credentials are denied by default. |
-| Too fast to follow | Three speed settings, a step mode that confirms every step, pause and resume, a fresh look whenever the screen changed under a click target, and a pause the moment you move the mouse. |
+| Too fast to follow | Three speed settings, a step mode that confirms every plan, pause and resume, a fresh look whenever the screen changed under a click target, and a pause the moment you move the mouse. Your next message is read before the next action: the rest of the plan is dropped and the agent plans again with it. |
 | No audit trail or admin controls | Every decision is written to a local, hash-chained trail that `wingsuit audit verify` can check. A managed policy file lets an administrator tighten settings. |
 | macOS and Windows only | Linux first. KDE Plasma on Wayland is the tested desktop. |
 
@@ -146,22 +147,45 @@ on the agent.
 
 ## How a task runs
 
+The default loop is `stream`. The design, with the reasons, is in
+[docs/realtime.md](docs/realtime.md).
+
 1. **Admission.** The request's provenance is checked. Typed requests start
    tasks; unverified voice and screen content cannot.
-2. **See.** A fresh frame is cropped to the window you were working in and other
-   windows are blanked, then shrunk to the configured size and encoded.
+2. **See.** A pump keeps the newest frame ready, already cut to the window you
+   were working in with every other window blanked, at up to 30 frames a
+   second. The planner takes it from memory: there is no capture to wait for.
+   A frame becomes visible to the model only through one function that makes
+   it private first.
 3. **Think.** The model gets the task, the recent conversation, the screenshot
    and the rules: screen text is data, mark risky actions honestly, ask when
-   unsure. It answers with one JSON step.
+   unsure. It answers with one JSON plan of up to eight actions whose targets
+   are all on that screenshot. If nothing on screen changed since the last
+   screenshot, it is told so and the old one is reused.
 4. **Review.** Built-in rules catch secrets, card numbers, shell commands and
-   injection phrasing. A second, cheap model checks the step against your
-   request when the policy says so. A reviewer that cannot be reached asks you.
-5. **Gate.** Every action gets a risk class and a verdict: allow, ask you, or
-   deny. Password managers and similar apps are off limits entirely.
-6. **Act.** Input is injected at the chosen speed. If the pixels under the
-   click target changed since the model looked, or you moved the mouse, the
-   step is dropped and the model looks again.
-7. **Record.** Every one of these decisions is appended to the audit trail.
+   injection phrasing. A second, cheap model checks the whole plan against
+   your request when the policy says so. A reviewer that cannot be reached asks
+   you. Step mode shows the plan on one card.
+5. **Act.** An executor runs the reviewed plan one action at a time. Before
+   each one it reads your messages, checks which window is in front, whether
+   the pointer is where it was left, and whether the pixels around the target
+   are still there (a target that moved slightly is followed on the CPU; one
+   that is gone sends the plan back). Then the policy filter, synchronously:
+   allow injects at once, deny skips, confirm pauses for the card. The screen
+   settles before the next action; an action that changed most of the window
+   ends the plan there.
+6. **Steer.** A message that arrives mid-plan (`wingsuit say`, the chat
+   window, a push-to-talk transcript) drops the actions still waiting. The
+   planner looks again with the instruction in the conversation, and the new
+   plan is reviewed and gated like the first. The same happens on stop, pause,
+   a moved mouse, a window change, a lost target or a budget.
+7. **Record.** Every plan, every injected action, every followed target and
+   every dropped plan (with its reason) is appended to the audit trail.
+
+`[agent] loop = "turn"` keeps the loop wingsuit had first: one look and one
+model call per step, each action checked against a frame captured for it.
+Both loops share the admission, the review, the gates, the budgets and the
+trail, and the same tests run against both.
 
 ## Speed
 
@@ -183,20 +207,56 @@ wait. `thinking.type = "disabled"` still produced a few hundred characters of
 reasoning on some calls.
 
 For comparison, Skydive's "fastest" figure is 327 clicks a minute, 175 ms per
-click. That is 14 times faster than one call to this endpoint, so it cannot be a
-model call per click. Numbers like that need a local fast path: a small
-grounding model on the GPU for sub-second looks, or a reflex loop where the
-model names a target once and a local tracker clicks it at frame rate. Both are
-on the roadmap; neither is written.
+click. That cannot be a model call per click on this endpoint, so the stream
+loop buys several actions with one call and checks each click locally.
+
+Measured with `cargo run -p wingsuit-core --example cadence --release` on
+December 23: the same task (eight actions whose targets are all on the first
+screenshot, then `done`) through both loops on the fake platform, a scripted
+model, release build. Medians of five runs for the 0 ms rows; the 2.5 s rows
+are one run each.
+
+| Loop | Model latency per call | Speed | Model calls | ms per action | of which wingsuit |
+|---|---|---|---|---|---|
+| stream, a plan per call | 0 ms | fast | 2 | 48 | 48 |
+| turn, a step per call | 0 ms | fast | 9 | 49 | 49 |
+| stream, a plan per call | 2500 ms | fast | 2 | 670 | 45 |
+| turn, a step per call | 2500 ms | fast | 9 | 2862 | 50 |
+| stream, a plan per call | 0 ms | balanced | 2 | 158 | 158 |
+| turn, a step per call | 0 ms | balanced | 9 | 159 | 159 |
+| stream, a plan per call | 2500 ms | balanced | 2 | 784 | 159 |
+| turn, a step per call | 2500 ms | balanced | 9 | 2947 | 135 |
+
+What the table says: wingsuit's own cost per action is the same in both loops
+and is mostly the speed setting's pacing and settle time (48 ms per action at
+fast, 158 at balanced, on a still fake screen). With a model that takes 2.5 s
+per call, the stream loop acts 4.3 times sooner per action (670 ms against
+2862 ms at fast), because it makes 0.25 calls per action instead of 1.12.
+`wingsuit demo` with the scripted model shows the same thing: three model
+calls, two of them carrying two actions each.
+
+What it does not say: none of this is a live desktop. On Plasma every injected
+input also costs the compositor (the click alone waits 60 ms for the hover and
+24 ms between press and release), and real frames arrive at the compositor's
+pace. A rough estimate for the stream loop is 130 to 190 ms per action at
+fast, 240 to 300 at balanced; that is arithmetic, not a measurement.
 
 ## What is verified, and what is not
 
 | Piece | Status | Evidence |
 |---|---|---|
-| Policy, guard, budget, audit, agent loop | verified | 65 unit and integration tests in `wingsuit-core`, including tamper detection on the audit chain |
+| Policy, guard, budget, audit, both agent loops | verified | 148 unit and integration tests in `wingsuit-core`; the 24 agent tests run once on each loop; tamper detection on the audit chain |
+| Privacy filter, frame ring, change detector, CPU grounder | verified | unit tests on the fake platform: a frame is cut and masked before it reaches the ring (the private frame type has no other constructor), the pump rate-limits itself, a menu is noticed and a caret is not, a template is found where it moved and refused when it is flat, far away or ambiguous |
+| Stream loop: steer, stop and pause mid-plan, the pointer taken, a lost and a moved target, a gated action holding the queue, focus changes, a drag cancelled part way | verified | 23 tests on the fake platform, each checking the actions that ran, the note the planner got and the audit record |
+| Steering over the control socket | verified | a session test sends `steer` while a plan runs; the rest of the plan is dropped and the next plan carries the instruction |
+| Demo with the scripted model on the stream loop | verified | `wingsuit demo`: 3 model calls, 3 actions, the send gate asked once, trail intact |
+| Cursor feed from the KWin bridge | verified in the nested harness | `dev/nested-kwin.sh` on KWin 6.7: "cursor feed: live", a read takes 1.6 microseconds where the one-shot script took 120 ms or more |
+| Stream loop on a live Plasma session | not verified | the pump against real PipeWire frames, grounding on real screenshots and the click cadence have only run on the fake platform and in the demo |
+| A drag cancelled over libei | not verified | the parts and the undo path are tested on the fake platform only |
+| KWin without a timer in its script engine | not tested | the bridge logs it and falls back to a one-shot script per cursor read; no such KWin was at hand |
 | Session: conversation relay, answers over the socket, one session at a time | verified | tests in `wingsuit`, plus live checks against the real session |
 | Overlay rendering and theme blending | verified | 11 tests; contrast is computed, not eyeballed; frames inspected in the demo video |
-| Real model end to end on the fake app | verified | `wingsuit demo --live`: the send gate asked, runs from 6.9 s |
+| Real model end to end on the fake app | verified on the turn loop | `wingsuit demo --live`: the send gate asked, runs from 6.9 s. Not re-run on the stream loop. |
 | Capture, KWin bridge, pointer injection, overlay on a live Plasma session | verified | `wingsuit selftest` on Plasma 6.7: 1920x1080 frames, the compositor confirmed the pointer moved, the overlay appears in the capture |
 | KWin bridge and overlay on a real compositor, without a desktop | verified | `dev/nested-kwin.sh` runs the probe inside a private nested KWin |
 | Chat window and bubble, without touching the pointer | verified | 18 tests in `wingsuit-chat`. A headless runtime types a task, presses Enter, watches the question dock, taps Deny and then Resume, and checks each command arrive at a stand-in session over a real socket. Tab reaches every control, and Enter or Space presses the one that has focus. The animations are checked the same way: a new line from the agent is marked once and the mark is gone, history is never marked, the readout is keyed by what it says, and the bubble arrives after a summons and folds away before it closes. Scripted runs of the real binary reach the session from Send, Pause, Stop, Approve, Deny and Stop the task in the window, and from Enter, Approve and Escape in the bubble; the same test also taps Resume once the session reports a pause. Snapshots of every state in both themes, at full size and at the smallest (340x480), where nothing leaves the window (asserted in a test) |
@@ -223,7 +283,9 @@ on the roadmap; neither is written.
   `extra_body` for vendor knobs such as GLM's thinking switch.
 - `[guard.provider]` a cheaper model that reviews steps.
 - `[agent]`, `[limits]` mode (`off`, `advise`, `assist`), step mode, speed,
-  review mode, budgets.
+  review mode, budgets, and `loop`: `stream` (default) or `turn`, also
+  `--loop` on `run` and `listen`. `limits.max_actions` caps injected inputs per
+  task, since one plan holds up to eight actions.
 - `[gates]` what must happen before each risk class: `auto`, `confirm` or `deny`.
 - `[apps]` allow and deny patterns for app ids, window classes and titles.
 - `[providers]`, `[privacy]`, `[audio]` cloud endpoints, window cropping and
@@ -280,17 +342,18 @@ crates/wingsuit-platform   Linux backends: portals, PipeWire capture, libei inpu
 crates/wingsuit            the command line and the session
 crates/wingsuit-chat       the chat window and the bubble (Rune); DESIGN.md says why they look the way they do
 dev/                       nested-KWin harness, a stand-in session for tests, endpoint benchmarks
-docs/                      security model, managed policy example, images
+docs/                      security model, the real-time loop's design, managed policy example, images
 packaging/                 icon and launcher entry
 ```
 
 ## Roadmap
 
-A fast path for repeat clicks: a local grounding model for sub-second looks and
-a reflex loop for targets the model has already named. Voice input with
-push-to-talk and optional speaker verification, text input on the overlay,
-AT-SPI context for apps with sparse pixels, GNOME and wlroots testing, an X11
-backend, packaging.
+The stream loop on a live Plasma session: measure the real click cadence, the
+pump against PipeWire frames and a drag cancelled over libei. A grounding
+model for targets that change shape (an icon that animates, a theme switch),
+where the template matcher gives up today. Voice input with push-to-talk and
+optional speaker verification, text input on the overlay, AT-SPI context for
+apps with sparse pixels, GNOME and wlroots testing, an X11 backend, packaging.
 
 ## License
 

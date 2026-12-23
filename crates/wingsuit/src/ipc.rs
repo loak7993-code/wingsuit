@@ -264,6 +264,7 @@ mod tests {
                         paused: false,
                         confirm: None,
                         window: String::new(),
+                        stream: None,
                     });
                 }
                 Command::Run { text, .. } => {

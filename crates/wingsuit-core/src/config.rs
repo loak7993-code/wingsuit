@@ -9,6 +9,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::LoopMode;
 use crate::audit::ScreenshotPolicy;
 use crate::frame::ImageFormat;
 use crate::policy::{
@@ -125,6 +126,9 @@ pub struct AgentSettings {
     pub guard: GuardMode,
     /// How many earlier screenshots stay in the conversation.
     pub history_images: usize,
+    /// "stream": a short plan per model call, reviewed once, run back to back
+    /// while you can steer it. "turn": one look and one call per step.
+    pub r#loop: LoopMode,
 }
 
 impl Default for AgentSettings {
@@ -135,6 +139,7 @@ impl Default for AgentSettings {
             speed: Speed::Balanced,
             guard: GuardMode::OnRisk,
             history_images: 4,
+            r#loop: LoopMode::Stream,
         }
     }
 }
@@ -649,6 +654,8 @@ max_tokens_field = "max_tokens"
 [agent]
 # "off", "advise" (explain and annotate only) or "assist" (act behind the gates).
 mode = "assist"
+# "stream": the model answers with a short plan of up to 8 actions, reviewed once and run back to back while you can steer it. "turn": one look and one model call per step, the loop wingsuit had first, and the fallback.
+loop = "stream"
 # Confirm every step before it runs.
 step_mode = false
 # "deliberate", "balanced" or "fast": how quickly input is injected.
@@ -660,6 +667,8 @@ history_images = 4
 
 [limits]
 max_steps = 40
+# Injected inputs per task. One plan of the stream loop holds up to 8 actions.
+max_actions = 120
 max_seconds = 900
 # Stop and ask once the task has cost this much (needs prices above). null disables.
 max_cost_usd = 5.0
@@ -884,6 +893,17 @@ api_key_cmd = ["echo", "sk-main-for-main-host"]
         cfg.agent.guard = GuardMode::Always;
         let (policy, _) = cfg.policy().unwrap();
         assert_eq!(policy.guard, GuardMode::Always);
+    }
+
+    #[test]
+    fn the_loop_is_stream_unless_the_config_says_turn() {
+        assert_eq!(Config::default().agent.r#loop, LoopMode::Stream);
+        let cfg = Config::parse("[agent]\nloop = \"turn\"\n").unwrap();
+        assert_eq!(cfg.agent.r#loop, LoopMode::Turn);
+        assert!(Config::parse("[agent]\nloop = \"fast\"\n").is_err());
+        // A file from before the switch existed still parses.
+        let cfg = Config::parse("[agent]\nspeed = \"fast\"\n").unwrap();
+        assert_eq!(cfg.agent.r#loop, LoopMode::Stream);
     }
 
     fn build_err(cfg: &Config) -> String {

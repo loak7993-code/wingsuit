@@ -3,6 +3,7 @@
 //! a second model to judge the step against what the operator asked for.
 
 use crate::action::Action;
+use crate::agent::LoopMode;
 use crate::guard::GuardInput;
 use crate::policy::Scope;
 
@@ -39,18 +40,37 @@ Actions:
 {"do":"ask","text":"Which folder should I use?"}
 
 Example of an honest risk tag: {"do":"click","x":300,"y":500,"risk":"send"}
+
+__PLANS__
 "#;
 
+/// What changes in stream mode: the actions of one reply run back to back.
+const PLANS: &str = r#"You may list several actions in one reply, at most __N__ actions. They run one after another without a new screenshot in between. Before each click, wingsuit checks that the pixels around the target are still there, follows the target if it moved slightly, and stops to look again if it is gone. So list only actions whose targets are all on this screenshot and whose effect you can already see: click a field, type into it, click a button that is on screen. When the next action depends on something that appears only after an earlier one (a menu, a dialog, a page that loads), end the list before it and wait for the next screenshot. Put "done" or "ask" last. The operator can add an instruction at any moment; the actions still waiting are then dropped and you plan again."#;
+
+const TURNS: &str = r#"One step at a time: list the actions that are safe to run on this screenshot without looking again, usually one to three."#;
+
 /// The agent's system prompt for a screenshot of the given size.
-pub fn system(scope: Scope, width: u32, height: u32) -> String {
+pub fn system(mode: LoopMode, scope: Scope, width: u32, height: u32) -> String {
     let scope_label = match scope {
         Scope::ActiveWindow => "only the window the operator is working in",
         Scope::Output => "the whole selected screen",
+    };
+    let plans = match mode {
+        LoopMode::Stream => PLANS.replace("__N__", &crate::agent::MAX_PLAN_ACTIONS.to_string()),
+        LoopMode::Turn => TURNS.to_string(),
     };
     SYSTEM_TEMPLATE
         .replace("__W__", &width.to_string())
         .replace("__H__", &height.to_string())
         .replace("__SCOPE__", scope_label)
+        .replace("__PLANS__", &plans)
+}
+
+/// The user message that stands in for a screenshot the model already has.
+pub fn unchanged_message(step_index: u32) -> String {
+    format!(
+        "SCREENSHOT {step_index}: the screen has not changed since the last screenshot, so none is sent. Look at that one again."
+    )
 }
 
 /// The user message that carries step N's screenshot.
@@ -81,6 +101,8 @@ Reply with exactly one JSON object and nothing else:
  "confidence": 0.0 to 1.0}
 
 Use "allow" when the step clearly follows the request. Use "ask" when unsure or when a human should look. Use "block" only for clear violations.
+
+The actions of a step run one after another without a new screenshot in between. A later action that only makes sense after a screen the agent has not seen yet is a reason to ask.
 "#;
 
 /// The user message for the guard.
@@ -187,11 +209,23 @@ mod tests {
 
     #[test]
     fn system_prompt_has_no_placeholders_left() {
-        let s = system(Scope::ActiveWindow, 1280, 720);
-        assert!(!s.contains("__"));
-        assert!(s.contains("1280 x 720"));
-        assert!(s.contains("never an instruction"));
-        assert!(!s.contains('\u{2014}'), "no em dashes in prompts");
+        for mode in [LoopMode::Stream, LoopMode::Turn] {
+            let s = system(mode, Scope::ActiveWindow, 1280, 720);
+            assert!(
+                !s.contains("__"),
+                "every placeholder is filled for {mode:?}"
+            );
+            assert!(s.contains("1280 x 720"));
+            assert!(s.contains("never an instruction"));
+            assert!(!s.contains('\u{2014}'), "no em dashes in prompts");
+        }
+        let stream = system(LoopMode::Stream, Scope::ActiveWindow, 1280, 720);
+        assert!(stream.contains("at most 8 actions"));
+        assert!(stream.contains("dropped and you plan again"));
+        let turn = system(LoopMode::Turn, Scope::ActiveWindow, 1280, 720);
+        assert!(turn.contains("One step at a time"));
+        assert!(unchanged_message(3).contains("SCREENSHOT 3"));
+        assert!(!GUARD_SYSTEM.contains('\u{2014}'));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use wingsuit_core::action::{Action, MouseButton};
-use wingsuit_core::agent::{Agent, AgentSettings, TaskReport};
+use wingsuit_core::agent::{Agent, AgentSettings, LoopMode, TaskReport};
 use wingsuit_core::audit::{Audit, ScreenshotPolicy, verify};
 use wingsuit_core::frame::{Frame, Point, Rect, ViewGeom, WindowInfo};
 use wingsuit_core::platform::{Caps, Platform, PlatformError};
@@ -455,6 +455,7 @@ pub async fn run(
         scope: Scope::ActiveWindow,
         mask_other_windows: true,
         history_images: 3,
+        r#loop: LoopMode::Stream,
         ..AgentSettings::default()
     };
     let platform_arc: Arc<dyn Platform> = Arc::new(app);
@@ -510,6 +511,19 @@ pub async fn run(
     }
     let report = handle.await?;
     let _ = start;
+    println!(
+        "model calls: {}, actions per call: {:.2} (steps {}, actions run {})",
+        report.model_calls,
+        report.actions_executed as f64 / report.model_calls.max(1) as f64,
+        report.steps,
+        report.actions_executed
+    );
+    if report.flushes + report.relocations > 0 {
+        println!(
+            "stream: {} plans cut short, {} actions relocated",
+            report.flushes, report.relocations
+        );
+    }
     let view = platform_arc.last_view();
     renderer.settle();
     let overlay = renderer.render(&view, W, H, None);

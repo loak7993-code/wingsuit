@@ -1,4 +1,4 @@
-//! Per-task ceilings: steps, wall time, money and input rate.
+//! Per-task ceilings: steps, actions, wall time, money and input rate.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -10,6 +10,7 @@ use crate::policy::Limits;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Exhausted {
     Steps(u32),
+    Actions(u32),
     Time(u64),
     Cost(f64),
 }
@@ -18,6 +19,7 @@ impl fmt::Display for Exhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Exhausted::Steps(n) => write!(f, "step limit reached ({n} steps)"),
+            Exhausted::Actions(n) => write!(f, "action limit reached ({n} actions)"),
             Exhausted::Time(s) => write!(f, "time limit reached ({s} s)"),
             Exhausted::Cost(c) => write!(f, "cost limit reached (${c:.2})"),
         }
@@ -29,9 +31,11 @@ pub struct Budget {
     limits: Limits,
     original: Limits,
     steps: u32,
+    actions: u32,
     start: Instant,
     cost: f64,
-    actions: VecDeque<Instant>,
+    /// When the last actions were injected, for the per-minute ceiling.
+    recent: VecDeque<Instant>,
 }
 
 impl Budget {
@@ -40,14 +44,20 @@ impl Budget {
             original: limits.clone(),
             limits,
             steps: 0,
+            actions: 0,
             start: Instant::now(),
             cost: 0.0,
-            actions: VecDeque::new(),
+            recent: VecDeque::new(),
         }
     }
 
     pub fn steps(&self) -> u32 {
         self.steps
+    }
+
+    /// Inputs injected so far.
+    pub fn actions(&self) -> u32 {
+        self.actions
     }
 
     pub fn remaining_steps(&self) -> u32 {
@@ -80,6 +90,10 @@ impl Budget {
             .limits
             .max_steps
             .saturating_add(self.original.max_steps.div_ceil(2));
+        self.limits.max_actions = self
+            .limits
+            .max_actions
+            .saturating_add(self.original.max_actions.div_ceil(2));
         self.limits.max_seconds = self
             .limits
             .max_seconds
@@ -102,6 +116,9 @@ impl Budget {
         if self.steps >= self.limits.max_steps {
             return Some(Exhausted::Steps(self.limits.max_steps));
         }
+        if self.limits.max_actions > 0 && self.actions >= self.limits.max_actions {
+            return Some(Exhausted::Actions(self.limits.max_actions));
+        }
         if self.elapsed().as_secs() >= self.limits.max_seconds {
             return Some(Exhausted::Time(self.limits.max_seconds));
         }
@@ -122,24 +139,21 @@ impl Budget {
         let cutoff = Instant::now()
             .checked_sub(Duration::from_secs(60))
             .unwrap_or_else(Instant::now);
-        let recent = self.actions.iter().filter(|t| **t > cutoff).count() as u32;
+        let recent = self.recent.iter().filter(|t| **t > cutoff).count() as u32;
         if recent < self.limits.max_actions_per_minute {
             return Duration::ZERO;
         }
-        let oldest = *self
-            .actions
-            .iter()
-            .find(|t| **t > cutoff)
-            .unwrap_or(&cutoff);
+        let oldest = *self.recent.iter().find(|t| **t > cutoff).unwrap_or(&cutoff);
         Duration::from_secs(60).saturating_sub(oldest.elapsed())
     }
 
     pub fn record_action(&mut self) {
+        self.actions += 1;
         let now = Instant::now();
-        self.actions.push_back(now);
+        self.recent.push_back(now);
         let cutoff = now.checked_sub(Duration::from_secs(120)).unwrap_or(now);
-        while self.actions.front().is_some_and(|t| *t < cutoff) {
-            self.actions.pop_front();
+        while self.recent.front().is_some_and(|t| *t < cutoff) {
+            self.recent.pop_front();
         }
     }
 }
@@ -152,6 +166,7 @@ mod tests {
     fn reports_the_first_ceiling_hit() {
         let mut b = Budget::new(Limits {
             max_steps: 2,
+            max_actions: 3,
             max_seconds: 600,
             max_cost_usd: Some(1.0),
             max_actions_per_minute: 60,
@@ -165,9 +180,43 @@ mod tests {
     }
 
     #[test]
+    fn actions_have_a_ceiling_of_their_own() {
+        let mut b = Budget::new(Limits {
+            max_steps: 99,
+            max_actions: 2,
+            max_seconds: 600,
+            max_cost_usd: None,
+            max_actions_per_minute: 60,
+        });
+        for _ in 0..2 {
+            assert!(b.exhausted().is_none());
+            b.record_action();
+        }
+        assert_eq!(b.actions(), 2);
+        assert_eq!(b.exhausted(), Some(Exhausted::Actions(2)));
+        b.extend();
+        assert!(
+            b.exhausted().is_none(),
+            "extending adds half of the ceiling"
+        );
+        b.record_action();
+        assert_eq!(b.exhausted(), Some(Exhausted::Actions(3)));
+        // Zero means no ceiling of this kind.
+        let mut free = Budget::new(Limits {
+            max_actions: 0,
+            ..Limits::default()
+        });
+        for _ in 0..500 {
+            free.record_action();
+        }
+        assert!(free.exhausted().is_none());
+    }
+
+    #[test]
     fn extension_adds_room() {
         let mut b = Budget::new(Limits {
             max_steps: 2,
+            max_actions: 1,
             max_seconds: 600,
             max_cost_usd: Some(1.0),
             max_actions_per_minute: 60,
@@ -184,6 +233,7 @@ mod tests {
     fn rate_limit_waits_when_the_window_is_full() {
         let mut b = Budget::new(Limits {
             max_steps: 99,
+            max_actions: 0,
             max_seconds: 600,
             max_cost_usd: None,
             max_actions_per_minute: 3,
@@ -199,6 +249,7 @@ mod tests {
     fn unknown_cost_never_stops() {
         let mut b = Budget::new(Limits {
             max_steps: 99,
+            max_actions: 0,
             max_seconds: 600,
             max_cost_usd: None,
             max_actions_per_minute: 60,

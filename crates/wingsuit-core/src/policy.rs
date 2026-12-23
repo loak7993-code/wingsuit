@@ -126,6 +126,9 @@ pub enum Scope {
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub max_steps: u32,
+    /// Injected inputs per task. A plan carries several actions where a step
+    /// used to carry one, so the step count alone bounds a task less tightly.
+    pub max_actions: u32,
     pub max_seconds: u64,
     pub max_cost_usd: Option<f64>,
     pub max_actions_per_minute: u32,
@@ -135,6 +138,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_steps: 40,
+            max_actions: 120,
             max_seconds: 900,
             max_cost_usd: Some(5.0),
             max_actions_per_minute: 90,

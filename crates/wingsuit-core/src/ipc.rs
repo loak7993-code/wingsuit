@@ -106,6 +106,10 @@ pub enum Update {
         /// The window the agent would look at now. Empty when that is unknown.
         #[serde(default)]
         window: String,
+        /// Where the stream loop is. Left out when the task is idle or the
+        /// session is older than this field, so both sides read the same bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream: Option<StreamInfo>,
     },
     /// A line of conversation: what you asked for, or what the agent says.
     Message {
@@ -133,6 +137,28 @@ pub enum Update {
     },
 }
 
+/// Where the stream loop is, for a window that shows how far a plan has got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct StreamInfo {
+    /// "planning" or "acting".
+    pub phase: String,
+    /// Actions of the plan still to run, the one being checked included.
+    pub queued: u32,
+    /// Actions in the plan.
+    pub plan: u32,
+}
+
+impl From<crate::agent::Progress> for StreamInfo {
+    fn from(p: crate::agent::Progress) -> Self {
+        Self {
+            phase: p.phase.label().to_string(),
+            queued: p.queued as u32,
+            plan: p.plan as u32,
+        }
+    }
+}
+
 /// Why the agent's line is the last one of a task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -155,6 +181,7 @@ impl Update {
                 paused,
                 confirm,
                 window,
+                stream,
             } => {
                 let pause = if *paused { " (paused)" } else { "" };
                 let waiting = if confirm.is_some() {
@@ -167,8 +194,14 @@ impl Update {
                 } else {
                     format!("  looking at: {window}")
                 };
+                let queue = match stream {
+                    Some(s) if s.phase == "acting" && s.plan > 0 => {
+                        format!("  ({} of {} actions left)", s.queued, s.plan)
+                    }
+                    _ => String::new(),
+                };
                 format!(
-                    "[{state}{pause}{waiting}] {headline}  step {step}/{max_steps}, {elapsed_seconds}s{looking}"
+                    "[{state}{pause}{waiting}] {headline}  step {step}/{max_steps}, {elapsed_seconds}s{looking}{queue}"
                 )
             }
             Update::Message { speaker, text, .. } => match speaker {
@@ -240,6 +273,54 @@ mod tests {
     }
 
     #[test]
+    fn the_stream_field_is_optional_in_both_directions() {
+        let update: Update = serde_json::from_str(
+            r#"{"event":"status","state":"Acting","headline":"click","step":1,"max_steps":40,"elapsed_seconds":3,"paused":false,"stream":{"phase":"acting","queued":2,"plan":5}}"#,
+        )
+        .unwrap();
+        let Update::Status { stream, .. } = &update else {
+            panic!("expected a status")
+        };
+        assert_eq!(
+            stream
+                .as_ref()
+                .map(|s| (s.phase.as_str(), s.queued, s.plan)),
+            Some(("acting", 2, 5))
+        );
+        assert_eq!(
+            update.describe(),
+            "[Acting] click  step 1/40, 3s  (2 of 5 actions left)"
+        );
+        // Without a plan, and for an older session, nothing extra is written or shown.
+        let plain = Update::Status {
+            state: "Thinking".into(),
+            headline: "Thinking".into(),
+            step: 1,
+            max_steps: 40,
+            elapsed_seconds: 0,
+            paused: false,
+            window: String::new(),
+            confirm: None,
+            stream: None,
+        };
+        let wire = serde_json::to_string(&plain).unwrap();
+        assert!(!wire.contains("stream"), "{wire}");
+        assert_eq!(plain.describe(), "[Thinking] Thinking  step 1/40, 0s");
+        // A phase a window does not know is still a string, never a parse error.
+        let later: Update = serde_json::from_str(
+            r#"{"event":"status","state":"x","headline":"","step":0,"max_steps":0,"elapsed_seconds":0,"paused":false,"stream":{"phase":"settling","queued":0,"plan":0}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            later,
+            Update::Status {
+                stream: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn messages_and_describe() {
         let say: Update = serde_json::from_str(
             r#"{"event":"message","speaker":"agent","text":"Opening it.","final_line":false}"#,
@@ -266,6 +347,7 @@ mod tests {
                 why: None,
                 options: vec![ConfirmOption::Approve, ConfirmOption::Deny],
             }),
+            stream: None,
         };
         assert_eq!(
             waiting.describe(),

@@ -12,6 +12,15 @@ fn policy() -> Policy {
     p
 }
 
+/// The settings every agent in these tests runs with: the loop under test,
+/// everything else as shipped.
+fn settings() -> AgentSettings {
+    AgentSettings {
+        r#loop: LOOP,
+        ..AgentSettings::default()
+    }
+}
+
 fn channel() -> (mpsc::Sender<UserEvent>, mpsc::Receiver<UserEvent>) {
     mpsc::channel(32)
 }
@@ -44,7 +53,7 @@ async fn run_with_events(
     )
     .with_settings(AgentSettings {
         max_image_width: 1280,
-        ..AgentSettings::default()
+        ..settings()
     });
     let report = agent.run(request).await;
     (report, provider)
@@ -89,7 +98,8 @@ async fn happy_path_acts_and_finishes() {
     assert!(report.summary().contains("steps 2"));
     let first = provider.requests()[0].messages.clone();
     assert!(
-        first[0].content[0] == ContentPart::Text(prompt::system(Scope::ActiveWindow, 320, 200))
+        first[0].content[0]
+            == ContentPart::Text(prompt::system(LOOP, Scope::ActiveWindow, 320, 200))
     );
     assert!(matches!(&first[1].content[0], ContentPart::Text(t) if t == "TASK: open the menu"));
 }
@@ -200,10 +210,15 @@ async fn voice_steering_cannot_use_an_earlier_approval() {
         .answer(ConfirmOption::Approve);
     let (tx, rx) = channel();
     let click = r#"{"actions":[{"do":"click","x":10,"y":10,"risk":"send"}]}"#;
-    let provider = Arc::new(
-        ScriptedProvider::new([click, click, &done("done")])
-            .with_latency(Duration::from_millis(250)),
-    );
+    // The stream loop drops the model call a steer interrupts, which uses up
+    // one reply; the turn loop keeps that reply and reads the steer after it.
+    let last = done("done");
+    let replies: Vec<&str> = match LOOP {
+        LoopMode::Stream => vec![click, click, click, &last],
+        LoopMode::Turn => vec![click, click, &last],
+    };
+    let provider =
+        Arc::new(ScriptedProvider::new(replies).with_latency(Duration::from_millis(250)));
     let agent = Agent::new(
         Arc::new(platform.clone()),
         provider.clone(),
@@ -211,7 +226,7 @@ async fn voice_steering_cannot_use_an_earlier_approval() {
         Audit::disabled(),
         rx,
     )
-    .with_settings(AgentSettings::default());
+    .with_settings(settings());
     let steer = {
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -245,7 +260,8 @@ async fn stop_pause_and_resume_events() {
         policy(),
         Audit::disabled(),
         rx,
-    );
+    )
+    .with_loop(LOOP);
     let resumer = {
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -269,6 +285,7 @@ async fn stop_pause_and_resume_events() {
         Audit::disabled(),
         rx,
     )
+    .with_loop(LOOP)
     .run(Request::operator("x"))
     .await;
     assert_eq!(report.stop, Some(StopReason::Stopped));
@@ -319,6 +336,7 @@ async fn model_guard_blocks_end_the_task_after_three_strikes() {
         Audit::disabled(),
         rx,
     )
+    .with_loop(LOOP)
     .with_model_guard(reviewer)
     .run(Request::operator("do not click"))
     .await;
@@ -350,7 +368,8 @@ async fn stale_target_requests_a_fresh_look() {
         policy(),
         Audit::disabled(),
         rx,
-    );
+    )
+    .with_loop(LOOP);
     let poker = tokio::spawn({
         let platform = platform.clone();
         async move {
@@ -392,7 +411,8 @@ async fn moving_the_mouse_pauses_until_resumed() {
         policy(),
         Audit::disabled(),
         rx,
-    );
+    )
+    .with_loop(LOOP);
     let nudger = {
         let platform = platform.clone();
         tokio::spawn(async move {
@@ -460,6 +480,7 @@ async fn provider_failure_retries_once_then_stops() {
         Audit::disabled(),
         rx,
     )
+    .with_loop(LOOP)
     .run(Request::operator("x"))
     .await;
     assert!(matches!(report.stop, Some(StopReason::Provider(_))));
@@ -506,10 +527,12 @@ async fn step_mode_asks_before_the_first_step_only_when_remembered() {
 #[tokio::test]
 async fn history_keeps_only_the_newest_screenshots() {
     let platform = FakePlatform::new(64, 48);
+    // Each step changes the screen, so the next one needs a fresh screenshot
+    // in the stream loop too.
     let replies = [
-        r#"{"actions":[{"do":"say","text":"one"}]}"#,
-        r#"{"actions":[{"do":"say","text":"two"}]}"#,
-        r#"{"actions":[{"do":"say","text":"three"}]}"#,
+        r#"{"actions":[{"do":"say","text":"one"},{"do":"click","x":5,"y":5}]}"#,
+        r#"{"actions":[{"do":"say","text":"two"},{"do":"click","x":6,"y":6}]}"#,
+        r#"{"actions":[{"do":"say","text":"three"},{"do":"click","x":7,"y":7}]}"#,
         &done("ok"),
     ];
     let provider = Arc::new(ScriptedProvider::new(replies.iter().copied()));
@@ -523,7 +546,7 @@ async fn history_keeps_only_the_newest_screenshots() {
     )
     .with_settings(AgentSettings {
         history_images: 2,
-        ..AgentSettings::default()
+        ..settings()
     });
     agent.run(Request::operator("x")).await;
     let requests = provider.requests();
@@ -610,12 +633,18 @@ async fn audit_trail_covers_the_whole_task() {
     let audit = Audit::open(dir.path(), ScreenshotPolicy::OnConfirm, vec![]).unwrap();
     let path = audit.path().unwrap();
     let report = Agent::new(Arc::new(platform.clone()), provider, policy(), audit, rx)
+        .with_loop(LOOP)
         .run(Request::operator("send it"))
         .await;
     assert!(report.stop.unwrap().is_success());
     let chain = crate::audit::verify(&path).unwrap();
     assert!(chain.is_intact());
-    assert_eq!(chain.records, 8);
+    // The stream loop also records each plan it reviewed.
+    let expected = match LOOP {
+        LoopMode::Stream => 10,
+        LoopMode::Turn => 8,
+    };
+    assert_eq!(chain.records, expected);
     let text = std::fs::read_to_string(&path).unwrap();
     for kind in [
         "task_start",
@@ -652,7 +681,8 @@ async fn denied_app_pauses_until_focus_moves() {
         policy(),
         Audit::disabled(),
         rx,
-    );
+    )
+    .with_loop(LOOP);
     let mover = {
         let platform = platform.clone();
         let tx = tx.clone();
@@ -715,6 +745,7 @@ async fn a_failed_reviewer_makes_even_auto_actions_wait_for_the_operator() {
         Audit::disabled(),
         channel().1,
     )
+    .with_loop(LOOP)
     .with_model_guard(Arc::new(BrokenReviewer))
     .run(Request::operator("open the menu"))
     .await;
@@ -739,6 +770,7 @@ async fn a_failed_reviewer_makes_even_auto_actions_wait_for_the_operator() {
         Audit::disabled(),
         channel().1,
     )
+    .with_loop(LOOP)
     .with_model_guard(Arc::new(OffTaskReviewer))
     .run(Request::operator("open the menu"))
     .await;
@@ -786,6 +818,7 @@ async fn a_task_stops_when_its_trail_cannot_be_written() {
         Audit::broken(),
         channel().1,
     )
+    .with_loop(LOOP)
     .run(Request::operator("open the menu"))
     .await;
     assert!(
@@ -809,10 +842,15 @@ async fn a_later_operator_message_does_not_launder_a_voice_instruction() {
         .answer(ConfirmOption::Approve);
     let (tx, rx) = channel();
     let click = r#"{"actions":[{"do":"click","x":10,"y":10,"risk":"send"}]}"#;
-    let provider = Arc::new(
-        ScriptedProvider::new([click, click, &done("done")])
-            .with_latency(Duration::from_millis(250)),
-    );
+    // The stream loop drops the model call a steer interrupts, which uses up
+    // one reply; the turn loop keeps that reply and reads the steer after it.
+    let last = done("done");
+    let replies: Vec<&str> = match LOOP {
+        LoopMode::Stream => vec![click, click, click, &last],
+        LoopMode::Turn => vec![click, click, &last],
+    };
+    let provider =
+        Arc::new(ScriptedProvider::new(replies).with_latency(Duration::from_millis(250)));
     let agent = Agent::new(
         Arc::new(platform.clone()),
         provider.clone(),
@@ -820,7 +858,7 @@ async fn a_later_operator_message_does_not_launder_a_voice_instruction() {
         Audit::disabled(),
         rx,
     )
-    .with_settings(AgentSettings::default());
+    .with_settings(settings());
     let steer = {
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -864,7 +902,7 @@ async fn nothing_read_from_the_screen_can_steer_a_task() {
         Audit::disabled(),
         rx,
     )
-    .with_settings(AgentSettings::default());
+    .with_settings(settings());
     let steer = {
         let tx = tx.clone();
         tokio::spawn(async move {

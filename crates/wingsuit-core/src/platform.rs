@@ -151,6 +151,9 @@ struct FakeState {
     cancelled_drags: u32,
     /// Marks on the screen that are not clicks: rectangles the test painted.
     marks: Vec<(Rect, [u8; 3])>,
+    /// A field that takes focus when clicked inside it, repainted as an app
+    /// would highlight it.
+    focus_field: Option<(Rect, [u8; 3])>,
 }
 
 /// An in-memory desktop. Actions mark the frame so the loop observes "change",
@@ -184,6 +187,7 @@ impl FakePlatform {
                 drag_steps: None,
                 cancelled_drags: 0,
                 marks: Vec::new(),
+                focus_field: None,
             })),
         }
     }
@@ -240,6 +244,12 @@ impl FakePlatform {
         let mut f = Frame::blank(st.frame.width, st.frame.height, rgb, st.seq);
         f.captured = st.frame.captured;
         st.frame = f;
+        self
+    }
+
+    /// Makes clicks inside `rect` repaint it, as a text field takes focus.
+    pub fn focus_field(self, rect: Rect, rgb: [u8; 3]) -> Self {
+        self.lock().focus_field = Some((rect, rgb));
         self
     }
 
@@ -417,6 +427,12 @@ impl Platform for FakePlatform {
             Action::Click { x, y, button, .. } => {
                 let p = geom.to_capture(Point::new(*x, *y));
                 st.pointer = Some(p);
+                if let Some((rect, rgb)) = st.focus_field
+                    && rect.contains(p)
+                {
+                    frame.fill(rect, rgb);
+                    frame.masks.clear();
+                }
                 paint(
                     &mut frame,
                     p,

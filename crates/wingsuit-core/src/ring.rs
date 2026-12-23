@@ -16,8 +16,9 @@ use crate::privacy::{self, Privacy, PrivateFrame};
 
 /// Side of one tile of the change map, in capture pixels.
 const TILE: i32 = 16;
-/// How long a frame may go without a successor before the screen counts as still.
-const QUIET: Duration = Duration::from_millis(60);
+/// How long a frame may go without a successor before the screen counts as
+/// still, at the least: the speed's own minimum settle time when that is longer.
+const QUIET: Duration = Duration::from_millis(30);
 /// Tiles whose mean brightness moved less than this did not change.
 const TILE_TOLERANCE: i16 = 10;
 /// Fewer tiles changed than this between two frames and they count as the same picture.
@@ -230,9 +231,9 @@ impl FrameRing {
     }
 
     /// Waits for the screen to stop changing after `after` was pushed, within
-    /// the speed's settle limits. Two like frames in a row, or a quiet gap,
-    /// mean it stopped. The settle never lasts past `settle_timeout` and
-    /// never returns before `settle_min`.
+    /// the speed's settle limits. Two like frames in a row, or a quiet gap of
+    /// the speed's minimum settle time, mean it stopped. The settle never
+    /// lasts past `settle_timeout` and never returns before `settle_min`.
     pub async fn settle(&self, after: Arc<Entry>, pacing: &Pacing) -> Settled {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + pacing.settle_timeout;
@@ -250,7 +251,8 @@ impl FrameRing {
             if until_deadline.is_zero() {
                 break;
             }
-            match self.wait_after(last.seq, QUIET.min(until_deadline)).await {
+            let quiet = QUIET.max(pacing.settle_min);
+            match self.wait_after(last.seq, quiet.min(until_deadline)).await {
                 Ok(next) => {
                     if next.change_from(&last, None) < SAME {
                         alike += 1;
@@ -259,18 +261,7 @@ impl FrameRing {
                     }
                     last = next;
                 }
-                Err(_) => {
-                    // Nothing arrived for a whole quiet gap. Before the minimum
-                    // settle time that only means the clock has to run.
-                    let rest = pacing
-                        .settle_min
-                        .saturating_sub(elapsed)
-                        .min(until_deadline);
-                    if !rest.is_zero() {
-                        tokio::time::sleep(rest).await;
-                    }
-                    break;
-                }
+                Err(_) => break,
             }
         }
         let changed = last.change_from(&after, None);

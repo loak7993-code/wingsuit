@@ -539,12 +539,12 @@ async fn an_off_limits_window_taking_focus_pauses_until_it_leaves() {
 }
 
 #[tokio::test]
-async fn a_large_change_after_an_action_drops_the_rest_of_the_plan() {
+async fn a_large_change_before_a_key_press_drops_the_rest_of_the_plan() {
     let platform = FakePlatform::new(320, 200);
     let replies = vec![
         plan(&joined(&[
             r#"{"do":"type","text":"hello"}"#.to_string(),
-            click(10, 10),
+            r#"{"do":"key","combo":"enter"}"#.to_string(),
             click(20, 20),
         ])),
         done("looked again"),
@@ -571,6 +571,40 @@ async fn a_large_change_after_an_action_drops_the_rest_of_the_plan() {
     assert_eq!(report.flushes, 1);
     let next = texts(&provider.requests()[1]);
     assert!(next.contains("changed most of the screen"), "{next}");
+    assert!(
+        platform
+            .actions()
+            .iter()
+            .all(|a| !matches!(a, Action::Key { .. })),
+        "enter was not pressed on a screen the planner never saw"
+    );
+}
+
+#[tokio::test]
+async fn a_field_taking_focus_does_not_stop_the_typing_after_it() {
+    let platform =
+        FakePlatform::new(320, 200).focus_field(Rect::new(40, 60, 240, 100), [235, 243, 255]);
+    platform.draw(Rect::new(40, 60, 240, 100), [255, 255, 255]);
+    let replies = vec![
+        plan(&joined(&[
+            click(100, 100),
+            r#"{"do":"type","text":"hello"}"#.to_string(),
+            r#"{"do":"key","combo":"tab"}"#.to_string(),
+        ])),
+        done("typed"),
+    ];
+    let (report, _) = run(
+        &platform,
+        replies,
+        INSTANT,
+        policy(),
+        Audit::disabled(),
+        silent(),
+    )
+    .await;
+    assert_eq!(report.stop, Some(StopReason::Done("typed".into())));
+    assert_eq!(platform.actions().len(), 3, "{:?}", platform.actions());
+    assert_eq!(report.flushes, 0, "a focus highlight is not a new screen");
 }
 
 const DRAG: &str = r#"{"do":"drag","from":{"x":10,"y":10},"to":{"x":200,"y":200}}"#;
@@ -757,6 +791,12 @@ async fn the_planner_is_told_when_nothing_changed_and_the_old_screenshot_is_reus
         "{second}"
     );
     assert!(report.summary().contains("2 screenshots reused"));
+    // The ring already held the frame; nothing waited for a capture.
+    assert!(
+        report.duration < Duration::from_millis(700),
+        "{:?}",
+        report.duration
+    );
 }
 
 #[tokio::test]

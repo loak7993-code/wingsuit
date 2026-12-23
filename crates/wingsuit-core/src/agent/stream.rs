@@ -19,9 +19,15 @@ use crate::ui::State;
 
 /// The most actions one reply may carry as a plan.
 pub const MAX_PLAN_ACTIONS: usize = 8;
-/// The share of the window's tiles an action must change before the rest of
-/// the plan counts as made for a screen that is gone.
-const UNEXPECTED_CHANGE: f32 = 0.2;
+/// How much of the window an action may change before the plan's next key
+/// press counts as made for a screen that is gone. A key press after a big
+/// change is the pattern that matters: a confirmation dialog the planner never
+/// saw, then Enter.
+const UNEXPECTED_KEY: f32 = 0.2;
+/// The same for typed text. A field taking focus repaints a large part of a
+/// window on its own, and typing into it is what the plan was for; only a
+/// change on the scale of a new page stops it.
+const UNEXPECTED_TYPE: f32 = 0.5;
 /// The share of sampled pixels around a target that must differ before the
 /// target counts as moved. The turn loop uses the same figure.
 const STALE_RATIO: f32 = 0.35;
@@ -370,9 +376,10 @@ impl Agent {
         }
     }
 
-    /// The newest private frame. When focus moved to another window on a
-    /// screen that is not changing, the ring has not followed yet: the pump
-    /// is asked to look again.
+    /// The newest private frame, which the pump has kept ready: no capture to
+    /// wait for unless nothing was ever pushed. When focus moved to another
+    /// window on a screen that is not changing, the ring has not followed
+    /// yet, so the pump is asked to look again.
     async fn newest(
         &mut self,
         run: &mut Run,
@@ -380,12 +387,12 @@ impl Agent {
         window: &WindowInfo,
     ) -> Result<Arc<Entry>, PlatformError> {
         let ring = stream.ring();
-        let entry = match ring
-            .wait_after(run.frame_seq, Duration::from_millis(1500))
-            .await
-        {
-            Ok(entry) => entry,
-            Err(_) => ring.latest().ok_or(PlatformError::FrameTimeout)?,
+        let entry = match ring.latest() {
+            Some(entry) => entry,
+            None => match ring.wait_after(0, Duration::from_millis(1500)).await {
+                Ok(entry) => entry,
+                Err(_) => ring.latest().ok_or(PlatformError::FrameTimeout)?,
+            },
         };
         let entry = if entry.frame().shows_same_view(window) {
             entry
@@ -514,6 +521,14 @@ impl Agent {
             } else {
                 action
             };
+            // The budget is read before the gate, so a card is never raised for
+            // an action a ceiling forbids anyway.
+            if let Some(exhausted) = run.budget.exhausted() {
+                notes.push(format!(
+                    "The budget stopped the plan before action {idx}: {exhausted}. It and the rest were not run."
+                ));
+                return self.flush(run, plan, idx, total - idx, Reason::Budget);
+            }
             let ctx = Context {
                 window: &plan.window,
                 step_no: plan.no,
@@ -534,12 +549,6 @@ impl Agent {
             }
             if let Some(reason) = plan.interrupted(run) {
                 return self.flush(run, plan, idx, total - idx, reason);
-            }
-            if let Some(exhausted) = run.budget.exhausted() {
-                notes.push(format!(
-                    "The budget stopped the plan before action {idx}: {exhausted}. It and the rest were not run."
-                ));
-                return self.flush(run, plan, idx, total - idx, Reason::Budget);
             }
             if let Err(stop) = self.pace(run).await {
                 self.note_flush(run, plan, idx, total - idx, Reason::Stop, json!({}));
@@ -625,7 +634,16 @@ impl Agent {
                     return Left::End(stop);
                 }
             };
-            if settled.changed >= UNEXPECTED_CHANGE && idx + 1 < total {
+            let limit = plan
+                .step
+                .actions
+                .iter()
+                .skip(idx + 1)
+                .find(|a| a.changes_state())
+                .and_then(change_limit);
+            if let Some(limit) = limit
+                && settled.changed >= limit
+            {
                 notes.push(format!(
                     "Action {idx} ({}) changed most of the screen, so the rest of the plan was not run. Here is a fresh screenshot.",
                     action.describe()
@@ -896,6 +914,20 @@ fn newest_screenshot_is_live(conversation: &[ChatMessage]) -> bool {
         }
     }
     false
+}
+
+/// How much of the window the action before `next` may change before `next`
+/// is dropped. A pointer action is checked against the live frame by its own
+/// target, so it needs no limit here; typed text tolerates a focus highlight;
+/// a key press after a large change is stopped.
+fn change_limit(next: &Action) -> Option<f32> {
+    if !next.changes_state() || next.anchor().is_some() {
+        return None;
+    }
+    Some(match next {
+        Action::Type { .. } => UNEXPECTED_TYPE,
+        _ => UNEXPECTED_KEY,
+    })
 }
 
 /// Compares the pixels around a planned target with the newest frame and,

@@ -1,0 +1,13 @@
+NAME="SteamOS"
+VERSION="3.7.8 (steamos)"
+ID=steamos
+ID_LIKE=arch
+VERSION_ID=3.7.8
+PRETTY_NAME="SteamOS 3.7.8"
+BUILD_ID=3.7.8
+VARIANT_ID=steamdeck
+HOME_URL="https://store.steampowered.com/steamdeck"
+DOCUMENTATION_URL="https://help.steampowered.com/en/faqs/view/7D04-6703-CC1A-6F26"
+SUPPORT_URL="https://steamcommunity.com/app/1675200/discussions/"
+BUG_REPORT_URL="https://github.com/ValveSoftware/steam-desktop/issues"
+LOGO=steamos

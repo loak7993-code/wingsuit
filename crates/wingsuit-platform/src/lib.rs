@@ -17,5 +17,5 @@ pub mod portal;
 pub mod theme;
 
 pub use frame_slot::FrameSlot;
-pub use linux::{Environment, LinuxOptions, LinuxPlatform, connect, inspect};
+pub use linux::{Environment, LinuxOptions, LinuxPlatform, connect, inspect, kwin_version};
 pub use wingsuit_core::platform::PlatformEvent;

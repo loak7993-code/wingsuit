@@ -1,0 +1,11 @@
+NAME="Solus"
+VERSION="4.6"
+ID=solus
+VERSION_ID=4.6
+PRETTY_NAME="Solus 4.6"
+ANSI_COLOR="1;38;2;80;80;80"
+HOME_URL="https://getsol.us/"
+DOCUMENTATION_URL="https://help.getsol.us/"
+SUPPORT_URL="https://discuss.getsol.us/"
+BUG_REPORT_URL="https://github.com/getsolus/packages/issues"
+LOGO=solus

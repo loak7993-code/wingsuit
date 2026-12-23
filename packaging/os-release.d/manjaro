@@ -1,0 +1,12 @@
+NAME="Manjaro Linux"
+PRETTY_NAME="Manjaro Linux"
+ID=manjaro
+ID_LIKE=arch
+BUILD_ID=rolling
+ANSI_COLOR="1;34"
+HOME_URL="https://manjaro.org/"
+DOCUMENTATION_URL="https://wiki.manjaro.org/"
+SUPPORT_URL="https://forum.manjaro.org/"
+BUG_REPORT_URL="https://gitlab.manjaro.org/manjaro/applications/issues"
+PRIVACY_POLICY_URL="https://manjaro.org/index.php/privacy-policy/"
+LOGO=manjaro

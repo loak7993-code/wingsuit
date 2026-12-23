@@ -127,6 +127,30 @@ pub async fn inspect() -> Environment {
     }
 }
 
+/// The running KWin's version, which is Plasma's, read from its support
+/// information on the session bus. None when there is no KWin to ask.
+pub async fn kwin_version() -> Option<String> {
+    let conn = zbus::Connection::session().await.ok()?;
+    let info: String = conn
+        .call_method(
+            Some("org.kde.KWin"),
+            "/KWin",
+            Some("org.kde.KWin"),
+            "supportInformation",
+            &(),
+        )
+        .await
+        .ok()?
+        .body()
+        .deserialize()
+        .ok()?;
+    info.lines().find_map(|l| {
+        l.strip_prefix("KWin version: ")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
 /// Opens the portal session, the input channel, the capture stream and the overlay.
 pub async fn connect(opts: LinuxOptions) -> Result<Arc<LinuxPlatform>, SetupError> {
     let session = portal::start(SessionOptions {

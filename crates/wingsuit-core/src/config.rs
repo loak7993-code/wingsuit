@@ -238,6 +238,7 @@ pub struct Config {
     pub capture: CaptureConfig,
     pub audit: AuditConfig,
     pub router: RouterConfig,
+    pub r#where: WhereConfig,
     pub local: LocalConfig,
 }
 
@@ -255,6 +256,18 @@ pub struct RouterConfig {
     /// so it may only be local.
     pub endpoint: Option<String>,
     /// The model name that endpoint expects. Defaults to "local".
+    pub model: Option<String>,
+}
+
+/// The "where" model: a small vision model on this machine that answers
+/// "which point of this screenshot is ..." in under a second. The setup
+/// wizard downloads and serves it; the agent does not ask it yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct WhereConfig {
+    /// An OpenAI-compatible endpoint on this machine, such as "http://127.0.0.1:8078/v1".
+    pub endpoint: Option<String>,
+    /// The model name that endpoint expects.
     pub model: Option<String>,
 }
 
@@ -525,6 +538,246 @@ impl ProviderConfig {
     }
 }
 
+/// A string the way TOML writes it: quotes escaped, in quotes.
+pub fn toml_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A list of strings the way TOML writes it, such as a command with its
+/// arguments.
+pub fn toml_string_array<S: AsRef<str>>(items: &[S]) -> String {
+    let items: Vec<String> = items.iter().map(|i| toml_string(i.as_ref())).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// Sets one key in the text of a config file and returns the new text. Every
+/// other line, comments included, stays where it was, so a file the user
+/// reads keeps its explanations. The key is dotted, as in the documentation
+/// ("provider.extra_body.thinking.type"); the value is TOML source, written
+/// with [toml_string] or [toml_string_array]. The result has to parse as a
+/// config, and the key has to come out as `literal` says, or nothing is
+/// returned.
+pub fn set_in_text(text: &str, key: &str, literal: &str) -> Result<String, String> {
+    let (path, leaf) = split_key(key)?;
+    let expected = parse_literal(literal)?;
+    let wanted = header_of(&path);
+    let mut out = String::with_capacity(text.len() + literal.len() + 32);
+    // The table the current line belongs to; empty is the top of the file.
+    let mut current = String::new();
+    let mut done = false;
+    // Blank lines just read: they belong after the table's last key, so they
+    // are held back until something follows them.
+    let mut blanks = String::new();
+    let flush = |out: &mut String, blanks: &mut String| {
+        out.push_str(blanks);
+        blanks.clear();
+    };
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.trim().is_empty() {
+            blanks.push_str(line);
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if current == wanted && !done {
+                push_key(&mut out, "", &leaf, literal);
+                done = true;
+            }
+            flush(&mut out, &mut blanks);
+            current = header_name(trimmed);
+        } else {
+            flush(&mut out, &mut blanks);
+            if current == wanted && !done && is_key_line(trimmed, &leaf) {
+                let indent = &line[..line.len() - trimmed.len()];
+                push_key(&mut out, indent, &leaf, literal);
+                done = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    if !done {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if current != wanted {
+            out.push_str(&format!("\n{wanted}\n"));
+        }
+        push_key(&mut out, "", &leaf, literal);
+    }
+    out.push_str(&blanks);
+    check_edit(&out, &path, &leaf, &expected)?;
+    Ok(out)
+}
+
+/// Replaces a table, and every table nested in it, with `block`: the text
+/// of the new table, header included. The wizard puts one section back to
+/// its documented default this way before filling it in again. When the
+/// table is not in the text yet, the block goes at the end.
+pub fn replace_tables(text: &str, name: &str, block: &str) -> Result<String, String> {
+    if !is_bare_key(name) {
+        return Err(format!("not a plain table name: {name:?}"));
+    }
+    let block = block.trim_end();
+    let whole = format!("[{name}]");
+    if !block
+        .split_inclusive('\n')
+        .any(|l| l.trim_start().starts_with('[') && header_name(l.trim_start()) == whole)
+    {
+        return Err(format!("the replacement block has no {whole} table"));
+    }
+    let nested = format!("[{name}.");
+    let mut out = String::with_capacity(text.len() + block.len() + 8);
+    let mut skipping = false;
+    let mut replaced = false;
+    // Blank lines at the end of the replaced tables come back as one, so the
+    // next table keeps its air.
+    let mut blank_pending = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') {
+            let header = header_name(trimmed);
+            let inside = header == whole || header.starts_with(&nested);
+            if inside && !skipping {
+                if !replaced {
+                    out.push_str(block);
+                    out.push('\n');
+                    replaced = true;
+                }
+            } else if !inside && skipping && blank_pending {
+                out.push('\n');
+            }
+            skipping = inside;
+            blank_pending = false;
+            if !inside {
+                out.push_str(line);
+            }
+        } else if skipping {
+            blank_pending |= trimmed.trim().is_empty();
+        } else {
+            out.push_str(line);
+        }
+    }
+    if skipping && blank_pending {
+        out.push('\n');
+    }
+    if !replaced {
+        if !out.is_empty() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        out.push_str(block);
+        out.push('\n');
+    }
+    toml::from_str::<toml::Value>(&out).map_err(|e| format!("after replacing {whole}: {e}"))?;
+    Ok(out)
+}
+
+/// One table of a config text: from its header up to the next header of any
+/// kind. None when there is no such table.
+pub fn section_of<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let whole = format!("[{name}]");
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let start = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with('[') && header_name(l.trim_start()) == whole)?;
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(start + 1)
+        .find(|(_, l)| l.trim_start().starts_with('['))
+        .map_or(lines.len(), |(i, _)| i);
+    let begin = lines[..start].iter().map(|l| l.len()).sum::<usize>();
+    let length = lines[start..end].iter().map(|l| l.len()).sum::<usize>();
+    Some(&text[begin..begin + length])
+}
+
+fn split_key(key: &str) -> Result<(Vec<String>, String), String> {
+    let parts: Vec<&str> = key.split('.').map(str::trim).collect();
+    if parts.iter().any(|p| !is_bare_key(p)) {
+        return Err(format!("not a plain dotted key: {key:?}"));
+    }
+    let leaf = parts[parts.len() - 1].to_string();
+    Ok((
+        parts[..parts.len() - 1]
+            .iter()
+            .map(|p| p.to_string())
+            .collect(),
+        leaf,
+    ))
+}
+
+fn is_bare_key(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The value a TOML literal stands for, read back through a line of TOML.
+fn parse_literal(literal: &str) -> Result<toml::Value, String> {
+    let mut line = toml::from_str::<toml::Value>(&format!("value = {literal}"))
+        .map_err(|e| format!("not a TOML value, {literal:?}: {e}"))?;
+    line.as_table_mut()
+        .and_then(|t| t.remove("value"))
+        .ok_or_else(|| format!("not a TOML value, {literal:?}"))
+}
+
+fn header_of(path: &[String]) -> String {
+    if path.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", path.join("."))
+    }
+}
+
+/// A header line as a table name: "[a.b]" from "[ a . b ]  # comment".
+fn header_name(line: &str) -> String {
+    let end = line.find(']').unwrap_or(line.len());
+    format!("[{}]", line[1..end].replace(' ', ""))
+}
+
+fn is_key_line(trimmed: &str, leaf: &str) -> bool {
+    trimmed
+        .strip_prefix(leaf)
+        .is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
+fn push_key(out: &mut String, indent: &str, leaf: &str, literal: &str) {
+    out.push_str(indent);
+    out.push_str(leaf);
+    out.push_str(" = ");
+    out.push_str(literal);
+    out.push('\n');
+}
+
+/// The edit counts only when the file still parses as a config and the key
+/// holds exactly the value that was asked for.
+fn check_edit(
+    text: &str,
+    path: &[String],
+    leaf: &str,
+    expected: &toml::Value,
+) -> Result<(), String> {
+    Config::parse(text)?;
+    let mut current =
+        &toml::from_str::<toml::Value>(text).map_err(|e| format!("config file: {e}"))?;
+    for part in path {
+        current = current
+            .get(part)
+            .ok_or_else(|| format!("{part} is missing after the edit"))?;
+    }
+    let found = current
+        .get(leaf)
+        .ok_or_else(|| format!("{leaf} is missing after the edit"))?;
+    if found != expected {
+        return Err(format!("{leaf} came out as {found}, not {expected}"));
+    }
+    Ok(())
+}
+
 /// Key resolution order: file, environment, command.
 /// Replaces a leading "~" with the home directory.
 fn expand_tilde(arg: &str) -> String {
@@ -720,6 +973,13 @@ trust_verified_voice = false
 # model = "local"
 # Set false to send every message to the agent.
 # enabled = true
+
+[where]
+# The "where" model: a small vision model on this machine that points at what
+# a task names ("the Send button") on a screenshot. The setup wizard downloads
+# and serves it; the agent does not ask it yet.
+# endpoint = "http://127.0.0.1:8078/v1"
+# model = "wingsuit-grounder"
 
 [local]
 # A command that starts the local model server when its endpoint is down. The
@@ -923,6 +1183,139 @@ api_key_cmd = ["echo", "sk-main-for-main-host"]
         cfg.provider.base_url = Some("https://api.openai.com/v1".into());
         let err = build_err(&cfg);
         assert!(err.contains("API key"), "{err}");
+    }
+
+    #[test]
+    fn a_key_can_be_set_in_the_text_without_touching_the_comments() {
+        let mut edited = set_in_text(
+            EXAMPLE_CONFIG,
+            "provider.model",
+            &toml_string("glm-5.3-flash"),
+        )
+        .expect("edit");
+        // The existing line is replaced in place; everything else stays.
+        assert!(edited.contains("# A vision model. Examples: gpt-5.4-mini"));
+        assert!(edited.contains("\nmodel = \"glm-5.3-flash\"\n# Defaults per kind."));
+        let cfg = Config::parse(&edited).unwrap();
+        assert_eq!(cfg.provider.model, "glm-5.3-flash");
+
+        // A key that is only a commented example is added at the end of its table.
+        edited = set_in_text(
+            &edited,
+            "provider.api_key_cmd",
+            &toml_string_array(&["cat", "~/.config/wingsuit/api_key"]),
+        )
+        .unwrap();
+        assert!(edited.contains("# api_key_cmd = [\"pass\", \"show\", \"openai/api-key\"]"));
+        assert!(
+            edited.contains("api_key_cmd = [\"cat\", \"~/.config/wingsuit/api_key\"]\n\n[guard]"),
+            "{edited}"
+        );
+        assert!(
+            edited.contains("# type = \"disabled\"\napi_key_cmd ="),
+            "{edited}"
+        );
+        assert_eq!(
+            Config::parse(&edited)
+                .unwrap()
+                .provider
+                .api_key_cmd
+                .as_deref(),
+            Some(&["cat".to_string(), "~/.config/wingsuit/api_key".to_string()][..])
+        );
+
+        // A table that is not there yet is appended.
+        edited = set_in_text(
+            &edited,
+            "provider.extra_body.thinking.type",
+            &toml_string("disabled"),
+        )
+        .unwrap();
+        assert!(edited.ends_with("[provider.extra_body.thinking]\ntype = \"disabled\"\n"));
+        let extra = Config::parse(&edited).unwrap().provider.extra_body.unwrap();
+        assert_eq!(extra["thinking"]["type"].as_str(), Some("disabled"));
+
+        // Setting it again replaces the line, not the file.
+        let again = set_in_text(
+            &edited,
+            "provider.extra_body.thinking.type",
+            &toml_string("enabled"),
+        )
+        .unwrap();
+        assert_eq!(
+            again
+                .lines()
+                .filter(|l| l.trim() == "[provider.extra_body.thinking]")
+                .count(),
+            1,
+            "{again}"
+        );
+        assert_eq!(
+            Config::parse(&again).unwrap().provider.extra_body.unwrap()["thinking"]["type"]
+                .as_str(),
+            Some("enabled")
+        );
+    }
+
+    #[test]
+    fn edits_the_config_would_refuse_are_refused() {
+        let x = toml_string("x");
+        // A key the config does not know.
+        assert!(set_in_text(EXAMPLE_CONFIG, "provider.modle", &x).is_err());
+        // A key that would break the file's shape.
+        assert!(set_in_text(EXAMPLE_CONFIG, "provider..model", &x).is_err());
+        assert!(set_in_text(EXAMPLE_CONFIG, "", &x).is_err());
+        // A value of the wrong type, or one that is not TOML.
+        assert!(set_in_text(EXAMPLE_CONFIG, "provider.model", "3").is_err());
+        assert!(set_in_text(EXAMPLE_CONFIG, "provider.model", "\"unterminated").is_err());
+        // A table named like a key of a table that is not a table.
+        assert!(set_in_text("[a]\nb = 1\n", "a.b.c", "1").is_err());
+        // A string with a quote in it survives the round trip.
+        let out = set_in_text(
+            EXAMPLE_CONFIG,
+            "provider.model",
+            &toml_string("a \"b\" \\ c"),
+        )
+        .unwrap();
+        assert_eq!(Config::parse(&out).unwrap().provider.model, "a \"b\" \\ c");
+        assert_eq!(
+            toml_string_array(&["cat", "/home/a b/api_key"]),
+            "[\"cat\", \"/home/a b/api_key\"]"
+        );
+    }
+
+    #[test]
+    fn a_table_can_be_put_back_to_its_documented_default() {
+        let user = "# my notes at the top\n[agent]\nspeed = \"fast\"\n\n[provider]\nmodel = \"old\"\nbase_url = \"https://old.example\"\n\n[provider.extra_body.thinking]\ntype = \"enabled\"\n\n[router]\nenabled = false\n";
+        let fresh = section_of(EXAMPLE_CONFIG, "provider").expect("the example has [provider]");
+        assert!(fresh.starts_with("[provider]\n") && fresh.contains("# A vision model."));
+        let out = replace_tables(user, "provider", fresh).expect("replace");
+        assert!(
+            out.starts_with("# my notes at the top\n[agent]\nspeed = \"fast\"\n\n[provider]\n"),
+            "{out}"
+        );
+        assert!(out.contains("# A vision model. Examples: gpt-5.4-mini"));
+        assert!(
+            out.ends_with("# type = \"disabled\"\n\n[router]\nenabled = false\n"),
+            "{out}"
+        );
+        assert!(!out.contains("old.example"), "{out}");
+        assert!(
+            !out.lines()
+                .any(|l| l.trim() == "[provider.extra_body.thinking]"),
+            "{out}"
+        );
+        let cfg = Config::parse(&out).unwrap();
+        assert_eq!(cfg.provider.model, "", "back to the documented default");
+        assert_eq!(cfg.agent.speed, Speed::Fast, "other tables stay");
+        assert!(!cfg.router_enabled(true));
+
+        // Without the table, the block goes to the end; other text is byte for byte the same.
+        let out = replace_tables("[agent]\nloop = \"turn\"\n", "provider", fresh).unwrap();
+        assert!(out.starts_with("[agent]\nloop = \"turn\"\n\n[provider]\n"));
+        assert_eq!(Config::parse(&out).unwrap().agent.r#loop, LoopMode::Turn);
+        assert!(replace_tables("[agent]\n", "a.b", fresh).is_err());
+        assert!(replace_tables("[agent]\n", "provider", "[guard]\n").is_err());
     }
 
     #[test]

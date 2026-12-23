@@ -2,6 +2,7 @@
 
 mod demo;
 mod ipc;
+mod onboard;
 mod session;
 
 use std::path::PathBuf;
@@ -99,6 +100,30 @@ enum Cmd {
     Chat,
     /// Open the quick bubble: type a task, press Enter. Bind it to a keyboard shortcut.
     Bubble,
+    /// Set wingsuit up the first time: the desktop, the model and its key, local models, the launcher, checks.
+    Onboard {
+        /// Take every default and ask nothing.
+        #[arg(long)]
+        yes: bool,
+        /// Download the two local models. Asked without it; the default is no.
+        #[arg(long)]
+        models: bool,
+        /// Never download the local models.
+        #[arg(long, conflicts_with = "models")]
+        no_models: bool,
+        /// Put a launcher on the desktop.
+        #[arg(long, conflicts_with = "no_desktop_shortcut")]
+        desktop_shortcut: bool,
+        /// Put no launcher on the desktop.
+        #[arg(long)]
+        no_desktop_shortcut: bool,
+        /// Start wingsuit at login.
+        #[arg(long, conflicts_with = "no_autostart")]
+        autostart: bool,
+        /// Do not start wingsuit at login.
+        #[arg(long)]
+        no_autostart: bool,
+    },
     /// Demo: the real loop against a fake mail app. Scripted model by default; --live uses the configured model.
     Demo {
         #[arg(long, default_value = "1.0")]
@@ -511,6 +536,46 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Pause => simple(&paths, ipc::Command::Pause).await,
         Cmd::Resume => simple(&paths, ipc::Command::Resume).await,
         Cmd::Console => ipc::console(&paths.socket_path()).await,
+        Cmd::Onboard {
+            yes,
+            models,
+            no_models,
+            desktop_shortcut,
+            no_desktop_shortcut,
+            autostart,
+            no_autostart,
+        } => {
+            let options = onboard::Options {
+                yes,
+                models: if models {
+                    Some(true)
+                } else if no_models {
+                    Some(false)
+                } else {
+                    None
+                },
+                desktop_shortcut: if desktop_shortcut {
+                    Some(true)
+                } else if no_desktop_shortcut {
+                    Some(false)
+                } else {
+                    None
+                },
+                autostart: if autostart {
+                    Some(true)
+                } else if no_autostart {
+                    Some(false)
+                } else {
+                    None
+                },
+            };
+            // A stopped wizard is not an error, but nothing should start after it.
+            let code = onboard::run(options).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Cmd::Chat => gui(&paths, GuiMode::Chat).await,
         Cmd::Bubble => gui(&paths, GuiMode::Bubble).await,
         Cmd::Status => {
@@ -710,33 +775,36 @@ async fn doctor(paths: &Paths, ping: bool) -> Result<()> {
                 println!("       (no prices configured; cost is shown as tokens)");
             }
             if ping {
-                let req = wingsuit_core::provider::ChatRequest {
-                    messages: vec![wingsuit_core::provider::ChatMessage::text(
-                        wingsuit_core::provider::Role::User,
-                        "Reply with the single word: pong",
-                    )],
-                    max_tokens: Some(8),
-                    temperature: None,
-                };
-                match provider.chat(&req).await {
-                    Ok(r) => ok(
-                        true,
-                        "ping",
-                        &format!(
-                            "{} ms, {} tokens in / {} out, reply: {:?}",
-                            r.latency.as_millis(),
-                            r.usage.input_tokens,
-                            r.usage.output_tokens,
-                            r.text.trim()
-                        ),
-                    ),
-                    Err(e) => ok(false, "ping", &e.to_string()),
+                match ping_model(provider.as_ref()).await {
+                    Ok(line) => ok(true, "ping", &line),
+                    Err(e) => ok(false, "ping", &e),
                 }
             }
         }
         Err(e) => ok(false, "provider", &e),
     }
     Ok(())
+}
+
+/// Sends the smallest request that proves the key works, and describes the
+/// answer in one line. The doctor and the setup wizard both use it.
+async fn ping_model(provider: &dyn ChatProvider) -> std::result::Result<String, String> {
+    let req = wingsuit_core::provider::ChatRequest {
+        messages: vec![wingsuit_core::provider::ChatMessage::text(
+            wingsuit_core::provider::Role::User,
+            "Reply with the single word: pong",
+        )],
+        max_tokens: Some(8),
+        temperature: None,
+    };
+    match provider.chat(&req).await {
+        Ok(r) => Ok(format!(
+            "the model answered in {} ms ({:?})",
+            r.latency.as_millis(),
+            r.text.trim()
+        )),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 struct Runtime {
